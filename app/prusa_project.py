@@ -344,7 +344,8 @@ class PrusaProjectSession(ProjectSession):
                 settings[change["key"]] = change["new"]
             elif change["kind"] == "preset":
                 self._apply_preset(settings, diff, n, change)
-            elif change["kind"] in ("move", "rotate", "scale", "orient"):
+            elif change["kind"] in ("move", "rotate", "scale", "tilt",
+                                    "stretch", "orient"):
                 model_xml = self._apply_transform_change(model_xml, change)
             elif change["kind"] == "extruder":
                 ms_xml = self._apply_extruder(ms_xml, change)

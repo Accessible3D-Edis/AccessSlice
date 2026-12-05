@@ -112,6 +112,31 @@ def rotation_taking(frm, to):
     return [col[c][r] for r in range(3) for c in range(3)]
 
 
+def axis_rotation(axis, degrees):
+    """The 9-number row-vector rotation by degrees about the plate's
+    X, Y or Z axis, right-handed (the slicers' own convention):
+    positive about X tips the top toward the front (-Y), positive
+    about Y tips the top toward the right (+X), positive about Z turns
+    counterclockwise seen from above."""
+    rad = math.radians(degrees)
+    c, s = math.cos(rad), math.sin(rad)
+    if axis == "x":
+        col = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    elif axis == "y":
+        col = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    elif axis == "z":
+        col = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+    else:
+        raise ValueError(f"Unknown axis {axis!r}.")
+    # Row-vector form is the transpose of the column-vector matrix.
+    return [col[k][r] for r in range(3) for k in range(3)]
+
+
+def axis_scaling(sx, sy, sz):
+    """The 9-number scaling along the plate's X, Y and Z axes."""
+    return [sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, sz]
+
+
 def bbox(points):
     """(minx, miny, minz, maxx, maxy, maxz) of an iterable of points."""
     xs, ys, zs = zip(*points)

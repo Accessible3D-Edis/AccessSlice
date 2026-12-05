@@ -25,6 +25,7 @@ program runs.
 """
 
 import ctypes
+import os
 import socket
 import sys
 import threading
@@ -33,6 +34,7 @@ import webbrowser
 import diagnostics
 import online
 import server
+import updater
 from version import VERSION
 
 WINDOW_TITLE = "AccessSlice"
@@ -68,6 +70,7 @@ def start_server(port):
                               name="accessslice-server")
     thread.start()
     online.start_background()  # does nothing when offline (tests)
+    updater.clean_old()        # installers of versions now installed
     return httpd
 
 
@@ -91,6 +94,20 @@ def open_window(url):
     # private_mode=False keeps the page's own storage (the 3D view's
     # remembered camera) between runs, like a browser would.
     webview.start(private_mode=False)
+
+
+def close_for_update():
+    """Close AccessSlice so the installer can replace its files: the
+    window first (run() then stops the server as on any close), and
+    the process for certain a few seconds later - the browser
+    fallback's message box would otherwise keep it alive."""
+    try:
+        import webview
+        for window in list(webview.windows):
+            window.destroy()
+    except Exception as e:  # noqa: BLE001 - the exit below still runs
+        diagnostics.log(f"Closing the window for the update: {e}")
+    threading.Timer(3.0, lambda: os._exit(0)).start()
 
 
 def message_box(text, title=WINDOW_TITLE):
@@ -130,6 +147,7 @@ def run(open_window_fn=open_window, fallback_fn=browser_fallback,
         return 1
     url = f"http://127.0.0.1:{port}/"
     httpd = start_server(port)
+    updater.set_quit(close_for_update)
     diagnostics.log(f"AccessSlice {VERSION} started as a window on {url}")
     online.count("app_starts")
     try:

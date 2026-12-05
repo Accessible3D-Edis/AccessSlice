@@ -7,9 +7,11 @@ contract the accessible3d.io side implements):
 1. THE UPDATE CHECK - on unless the user turns it off on the Privacy
    page. At most once a day AccessSlice asks accessible3d.io for the
    newest version, sending only its own version number. A newer one
-   is announced on the Home page with a button that opens the
-   download page in the user's browser; nothing is downloaded or
-   installed by AccessSlice itself.
+   is announced on the Home page. Nothing is downloaded or installed
+   unless the user asks: then updater.py downloads the installer from
+   the GitHub release, checks it against the SHA-256 the answer
+   carries, and asks before installing (from 1.3.0; before that, and
+   without a SHA-256, the button opens the download page).
 2. USAGE STATISTICS - OFF until the user says yes (a one-time
    question on the Home page; the Privacy page changes it any time).
    Once a week AccessSlice sends counts of what it was used for: a
@@ -151,6 +153,11 @@ def printer_model(name):
             and _PRINTER_SHAPE.match(name)):
         return name
     return CUSTOM_PRINTER
+
+
+def _clean_sha(text):
+    text = str(text or "").strip().lower()
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
 
 
 def safe_download_url(url):
@@ -300,6 +307,10 @@ def check_update(now=None):
             "version": latest,
             "url": safe_download_url(answer.get("download_url")),
             "notes": str(answer.get("notes") or "")[:300],
+            # The installer's SHA-256 (64 hex digits) lets updater.py
+            # download and check the installer itself; anything else
+            # is dropped, and then only the download page is offered.
+            "sha256": _clean_sha(answer.get("installer_sha256")),
         }
         save_state(state)
     return True

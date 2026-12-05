@@ -12,9 +12,9 @@ programs and never showed one, which is why it went unnoticed.
 
 Every helper launch passes hidden() so the helper runs without a
 window; its output still goes wherever the call sends it (the CLI
-log file, a pipe, nowhere). The two deliberate launches of programs
-the user is meant to see - the slicer itself and File Explorer -
-do not use it.
+log file, a pipe, nowhere). The deliberate launches of programs
+the user is meant to see - the slicer itself, File Explorer and the
+update installer's progress window - do not use it.
 """
 
 import subprocess

@@ -20,6 +20,20 @@ SHORTCUTS = {
     "send": "Ctrl+Shift+G",       # Send print job
 }
 
+# The build plate types this slicer's engine really honours, as
+# (curr_bed_type value, words, the filament's bed temperature key).
+# Verified 2026-12-05 by slicing with each value and reading the bed
+# temperature from the G-code: any other name is silently sliced as a
+# Cool Plate, so only these are ever offered.
+BED_TYPES = (
+    ("Textured PEI Plate", "Textured PEI plate", "textured_plate_temp"),
+    ("High Temp Plate", "Smooth PEI plate (High Temp plate)",
+     "hot_plate_temp"),
+    ("Supertack Plate", "Cool Plate SuperTack", "supertack_plate_temp"),
+    ("Cool Plate", "Cool plate", "cool_plate_temp"),
+    ("Engineering Plate", "Engineering plate", "eng_plate_temp"),
+)
+
 # Shown on the setup page as the path example.
 EXE_EXAMPLE = "C:\\Program Files\\Bambu Studio\\bambu-studio.exe"
 

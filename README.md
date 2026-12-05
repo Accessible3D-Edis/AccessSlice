@@ -73,6 +73,8 @@ a new job to the finished part:
 These printers have not been tested by the developer, but AccessSlice
 users have printed with them and reported that it works:
 
+- **Bambu Lab A1**, with Bambu Studio (reported by a user,
+  December 2026, including the AMS Lite)
 - **Bambu Lab A1 mini**, with Bambu Studio (reported by two users,
   November 2026, including the AMS Lite)
 
@@ -84,7 +86,7 @@ do, please report how it went (see "Reporting a problem or a new
 printer").
 
 - **Other Bambu Lab printers** that Bambu Studio can send to (P1S,
-  P1P, A1, X1E, H2D and others). Sending goes through Bambu
+  P1P, X1E, H2D and others). Sending goes through Bambu
   Studio, so anything Bambu Studio can print to should work.
 - **Other Prusa printers with PrusaLink**: Core One L, MK4 and MK4S,
   MK3.9 and MK3.5, XL, and the MINI with Prusa's network module or a
@@ -130,7 +132,7 @@ can tell you when a new version is out (see Privacy and safety).
 1. Open the **Releases** page of this project on GitHub:
    https://github.com/Accessible3D-Edis/AccessSlice/releases
 2. Under the newest release, download `AccessSlice-Setup-<version>.exe`
-   (for example `AccessSlice-Setup-1.2.0.exe`).
+   (for example `AccessSlice-Setup-1.3.0.exe`).
 3. Run the downloaded file. The installer is a standard Windows
    installer and reads well with a screen reader. Press Next through
    its pages; the defaults are right for almost everyone.
@@ -352,14 +354,20 @@ and can be read at any time.
 
 - **Your models and projects never leave your computer.** AccessSlice
   talks to itself (on 127.0.0.1), to your own printer on your own
-  network when you send or follow a print, and to accessible3d.io for
-  the two things below - nothing else.
+  network when you send or follow a print, to accessible3d.io for
+  the two things below, and to GitHub only when you ask it to
+  download an update - nothing else.
 - **The update check** (on; switch it off on the Privacy page, linked
   from Home): once a day AccessSlice asks accessible3d.io for the
   newest version, sending only its own version number. A newer
-  version is announced on the Home page with a button that opens the
-  download page in your browser. Nothing is downloaded or installed
-  by itself.
+  version is announced on the Home page. Nothing is downloaded or
+  installed by itself: press **Download and install**, and
+  AccessSlice downloads the installer from its official GitHub
+  release, checks that it is exactly the published file (its SHA-256
+  fingerprint), and asks "Install now?". Yes closes AccessSlice, the
+  installer runs without questions, and AccessSlice starts again with
+  your settings. A file that does not match is deleted and never run.
+  The download page in your browser stays available as before.
 - **Anonymous usage reports** (off unless you say yes; AccessSlice
   asks once): about once a week, a random install number, the
   AccessSlice and Windows versions, the slicer, the printer models and
@@ -499,6 +507,8 @@ itself. Code signing is one configuration file away; see
   - `coffee.py` - the buy-me-a-coffee pop-up's rules.
   - `online.py` - the update check and the opt-in anonymous usage
     reports, the only things sent to accessible3d.io.
+  - `updater.py` - downloads, checks and installs an update, only
+    when the user asks.
   - `step_mesh.py` - STEP models meshed before the slicer's engine
     builds the project.
   - `diagnostics.py` - the activity log behind the Diagnostics page.

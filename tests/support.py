@@ -362,6 +362,51 @@ def make_fake_creality_engine(sandbox):
     return script
 
 
+# The fake Creality Print 7.3 engine (probed 2026-12-05): headless
+# only with --cli, writes OUTDIR/plate_N.gcode and nothing else; the
+# report's numbers are comments in the G-code. "refused" is an older
+# Creality Print meeting --cli.
+
+_FAKE_CREALITY_CLI_SCRIPT = r'''
+import os, sys
+
+out_dir, behaviour = sys.argv[1], sys.argv[2]
+if behaviour == "refused":
+    print("[2026-12-05 23:56:44.309373] [0x00003918] [error]   "
+          "crealityprint_main start")
+    print("Invalid option --cli")
+    sys.exit(1)
+if behaviour == "fail":
+    print("plate 1: Nothing to be sliced, Either the print is empty")
+    sys.exit(127)
+os.makedirs(out_dir, exist_ok=True)
+if behaviour == "silent":
+    sys.exit(0)
+LINES = [
+    "; HEADER_BLOCK_START", "; total layer number: 3",
+    "; HEADER_BLOCK_END",
+    "EXCLUDE_OBJECT_DEFINE NAME=Dodecagon_plant_cover.stl_id_0_copy_0 "
+    "CENTER=175,175",
+    "EXCLUDE_OBJECT_DEFINE NAME=Dodecagon_plant_cover.stl_id_0_copy_1 "
+    "CENTER=100,100",
+    "G28", ";LAYER_CHANGE", ";Z:0.2", "G1 Z0.2",
+    "; filament used [g] = 132.57, 4.25",
+    "; estimated printing time (normal mode) = 2h 46m 2s",
+]
+with open(os.path.join(out_dir, "plate_1.gcode"), "w") as f:
+    f.write(chr(10).join(LINES) + chr(10))
+sys.exit(0)
+'''
+
+
+def make_fake_creality_cli_engine(sandbox):
+    """Write the fake Creality Print 7.3 engine; returns its path. Use
+    with a patched creality_engine.build_cli_command."""
+    script = Path(sandbox) / "fake_creality_cli_engine.py"
+    script.write_text(_FAKE_CREALITY_CLI_SCRIPT, encoding="utf-8")
+    return script
+
+
 # -------------------------------------------- fake K-series printer
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

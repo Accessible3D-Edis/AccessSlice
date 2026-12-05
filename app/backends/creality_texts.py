@@ -26,6 +26,22 @@ SHORTCUTS = {
 EXE_EXAMPLE = ("C:\\Program Files\\Creality\\Creality Print 7.0"
                "\\CrealityPrint.exe")
 
+# The build plate types Creality Print's engine honours, as
+# (curr_bed_type value, words, the filament's bed temperature key).
+# Verified 2026-12-06 on Creality Print 7.3.3 by slicing with each
+# value and reading the plate type the engine wrote into the G-code:
+# "Supertack Plate", "Textured Cool Plate", "Smooth PEI Plate" and
+# "Cool Plate (SuperTack)" are sliced as a Cool Plate without a word,
+# so only these are offered.
+BED_TYPES = (
+    ("Textured PEI Plate", "Textured PEI plate", "textured_plate_temp"),
+    ("High Temp Plate", "Smooth PEI plate (High Temp plate)",
+     "hot_plate_temp"),
+    ("Epoxy Resin Plate", "Epoxy resin plate", "epoxy_resin_plate_temp"),
+    ("Cool Plate", "Cool plate", "cool_plate_temp"),
+    ("Engineering Plate", "Engineering plate", "eng_plate_temp"),
+)
+
 
 def slice_and_send_html(name):
     return (f"{name} opens with this project. Slicing and sending "

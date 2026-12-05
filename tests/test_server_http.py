@@ -433,6 +433,80 @@ class EndToEndTests(unittest.TestCase):
         # Clean up the staged transforms for the tests that follow.
         session.pending.clear()
 
+    def test_25c_tilt_and_one_size_through_the_form(self):
+        """A tilt about X and a new height in millimetres, then a
+        width as a percentage, then keep proportions (2026-12 user
+        request)."""
+        session = server.state["session"]
+        session.pending.clear()
+
+        def page_fields():
+            _s, _h, body = get("/project/placement")
+            names = ("x__2", "y__2", "sizex__2", "sizey__2", "sizez__2")
+            return {n: re.search(rf'name="{n}" value="([^"]*)"',
+                                 body).group(1) for n in names}
+
+        f = page_fields()
+        status, headers, _body = post(
+            "/project/placement", x__2=f["x__2"], y__2=f["y__2"],
+            rotx__2="45", sizez__2="20", basesizex__2=f["sizex__2"],
+            basesizey__2=f["sizey__2"], basesizez__2=f["sizez__2"],
+            sizex__2=f["sizex__2"], sizey__2=f["sizey__2"])
+        self.assertEqual(status, 303)
+        self.assertIn("2 change(s) staged", location_of(headers))
+        self.assertAlmostEqual(session.object_size("2")[2], 20.0, places=3)
+        self.assertIn("tilt", {c["kind"] for c in session.pending})
+        # Untouched fields re-posted as shown stage nothing more.
+        f = page_fields()
+        _s, headers, _b = post(
+            "/project/placement", x__2=f["x__2"], y__2=f["y__2"],
+            sizex__2=f["sizex__2"], basesizex__2=f["sizex__2"],
+            sizez__2=f["sizez__2"], basesizez__2=f["sizez__2"])
+        self.assertIn("Nothing changed", location_of(headers))
+        # A percentage of the shown width.
+        width = float(f["sizex__2"])
+        post("/project/placement", x__2=f["x__2"], y__2=f["y__2"],
+             sizex__2="50%", basesizex__2=f["sizex__2"])
+        self.assertAlmostEqual(session.object_size("2")[0], width / 2,
+                               places=2)
+        self.assertAlmostEqual(session.object_size("2")[2], 20.0, places=2)
+        # Keep proportions: one size scales the whole object.
+        f = page_fields()
+        depth = float(f["sizey__2"])
+        _s, headers, _b = post(
+            "/project/placement", x__2=f["x__2"], y__2=f["y__2"],
+            sizey__2=f"{depth * 2:.2f}", basesizey__2=f["sizey__2"],
+            keepprop__2="1")
+        self.assertIn("staged", location_of(headers))
+        self.assertAlmostEqual(session.object_size("2")[1], depth * 2,
+                               places=1)
+        # Nonsense is a friendly problem, not a crash.
+        _s, headers, _b = post(
+            "/project/placement", x__2=f["x__2"], y__2=f["y__2"],
+            sizez__2="tall", basesizez__2=f["sizez__2"])
+        self.assertIn("Problem", location_of(headers))
+        session.pending.clear()
+
+    def test_25d_build_plate_type_on_the_adhesion_tab(self):
+        session = server.state["session"]
+        session.pending.clear()
+        _s, _h, body = get("/project/adhesion")
+        self.assertIn('name="bed_type"', body)
+        self.assertIn("Smooth PEI plate (High Temp plate)", body)
+        _s, headers, _b = post("/project/adhesion",
+                               bed_type="Supertack Plate")
+        self.assertIn("1 change(s) staged", location_of(headers))
+        self.assertEqual(session.pending[0]["new"], "Supertack Plate")
+        # A plate the Benchy's PETG has no temperature for is named.
+        _s, headers, _b = post("/project/adhesion", bed_type="Cool Plate")
+        self.assertIn("Filament 2 has no bed temperature",
+                      location_of(headers))
+        # A value the engine would quietly ignore is refused.
+        _s, headers, _b = post("/project/adhesion",
+                               bed_type="Glass Plate")
+        self.assertIn("Problem", location_of(headers))
+        session.pending.clear()
+
     def test_26_object_settings_page_renders_and_guards_bad_ids(self):
         status, _headers, body = get("/project/object/2")
         self.assertEqual(status, 200)

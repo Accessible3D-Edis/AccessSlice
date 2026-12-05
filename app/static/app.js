@@ -418,6 +418,39 @@
     return;
   }
 
+  /* ------------------------------------------- update-download poll */
+
+  // The update page while the installer downloads: poll every second,
+  // speak the progress every ten seconds, and load the question page
+  // ("Install now?") the moment the download is checked or failed.
+  // Without script the page's "Check progress" link does the same.
+  var updateLine = document.getElementById("update-line");
+  if (updateLine) {
+    var updateTicks = 0;
+    var updatePoll = function () {
+      fetch("/api/update")
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.next) {
+            window.location = data.next;
+            return;
+          }
+          updateTicks += 1;
+          if (updateTicks % 10 === 0 && data.text) {
+            updateLine.textContent = data.text;
+          }
+          setTimeout(updatePoll, 1000);
+        })
+        .catch(function () {
+          updateLine.textContent =
+            "Lost contact with AccessSlice - is the program still " +
+            "running?";
+        });
+    };
+    setTimeout(updatePoll, 1000);
+    return;
+  }
+
   /* ------------------------------------------- slicing-screen poll */
 
   // The in-app slicing progress page: poll the job every second, speak

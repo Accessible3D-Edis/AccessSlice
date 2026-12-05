@@ -27,6 +27,8 @@ APP = Path(__file__).resolve().parents[1] / "app"
 VISIBLE_LAUNCHES = {
     ("server.py", "launch_slicer"),
     ("usbcopy.py", "reveal"),
+    # The update installer: its progress window is meant to be seen.
+    ("updater.py", "_launch"),
 }
 
 

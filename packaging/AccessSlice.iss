@@ -12,7 +12,9 @@
 ;     AccessSlice still runs, in the browser,
 ;   - makes a Start menu entry and an optional desktop shortcut,
 ;   - registers an uninstaller in Apps and Features,
-;   - never touches the user's AccessSlice configuration in AppData.
+;   - never touches the user's AccessSlice configuration in AppData,
+;   - when AccessSlice's own updater runs it with /SILENT, asks nothing
+;     and starts AccessSlice again at the end.
 ;
 ; The wizard is Inno Setup's standard one, which screen readers read.
 
@@ -72,6 +74,10 @@ Name: "{autodesktop}\AccessSlice"; Filename: "{app}\AccessSlice.exe"; Tasks: des
 
 [Run]
 Filename: "{app}\AccessSlice.exe"; Description: "Start AccessSlice now"; Flags: nowait postinstall skipifsilent
+; An update started from inside AccessSlice runs this installer with
+; /SILENT (app\updater.py): AccessSlice starts again by itself once its
+; files are replaced.
+Filename: "{app}\AccessSlice.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
 // The WebView2 runtime writes its version under one of these keys

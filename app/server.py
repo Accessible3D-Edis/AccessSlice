@@ -52,6 +52,11 @@ Routes:
   GET  /api/control         the running command's events as JSON
   POST /project/close       close the project
   GET  /static/<file>       stylesheet and the one script
+  POST /update/open         open the download page in the browser
+  POST /update/download     download the new version's installer
+  GET  /update              its progress, then "Install now?"
+  GET  /api/update          the download's progress as JSON
+  POST /update/install      start the verified installer and close
 """
 
 import datetime
@@ -79,6 +84,7 @@ import preview
 import printer_control
 import slicer_project
 import toolpath
+import updater
 import viewport
 import webui
 from errors import ProjectError
@@ -248,6 +254,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    @staticmethod
+    def _update_snapshot():
+        """The update download of this run, as a dict, or None."""
+        job = updater.current()
+        return job.snapshot() if job else None
 
     def _send_json(self, obj):
         data = json.dumps(obj).encode("utf-8")
@@ -467,7 +479,9 @@ class Handler(BaseHTTPRequestHandler):
                 control=getattr(backend_for(config).lan, "CAN_CONTROL",
                                 False),
                 usage_question=not online.usage_asked(config),
-                update=online.update_available(config)))
+                update=online.update_available(config),
+                in_app=updater.offer(config),
+                download=self._update_snapshot()))
         if parts == ["tour"]:
             first = self._query().get("first", [""])[0] == "1"
             return self._send_html(webui.render_tour(
@@ -612,6 +626,22 @@ class Handler(BaseHTTPRequestHandler):
 
         if parts == ["building"]:
             return self._get_building(config)
+
+        if parts == ["update"]:
+            offer = updater.offer(config)
+            return self._send_html(webui.render_update(
+                offer, self._update_snapshot(),
+                unsaved=bool(state["session"] and state["session"].pending),
+                msg=self._msg()))
+        if parts == ["api", "update"]:
+            snap = self._update_snapshot()
+            if snap is None:
+                return self._send_json({"status": "none", "next": "/"})
+            return self._send_json({
+                "status": snap["status"],
+                "text": updater.progress_words(snap),
+                "next": (None if snap["status"] == "downloading"
+                         else "/update")})
 
         if parts == ["api", "slice"]:
             job = state["slice_job"]
@@ -980,6 +1010,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/privacy", msg=(
                 "The update check is on." if on else
                 "The update check is off."))
+        if parts == ["update", "download"]:
+            offer = updater.offer(config)
+            if offer is None:
+                return self._redirect("/", msg=(
+                    "There is no update to download from inside "
+                    "AccessSlice right now."))
+            updater.start_download(offer[0], offer[1])
+            return self._redirect("/update", msg=(
+                f"Downloading AccessSlice {offer[0]}."))
+        if parts == ["update", "install"]:
+            offer = updater.offer(config)
+            if offer is None:
+                return self._redirect("/")
+            try:
+                updater.install(offer[0], offer[1])
+            except updater.UpdateError as e:
+                return self._redirect("/update", msg=str(e))
+            return self._send_html(webui.render_installing(offer[0]))
         if parts == ["update", "open"]:
             url = online.open_download(config)
             diagnostics.log(f"Opened the download page {url}")
@@ -1832,8 +1880,13 @@ class Handler(BaseHTTPRequestHandler):
         # slicer's preset library. Raises ProjectError with guidance.
         # note: prepended to the spoken open message (e.g. how a freshly
         # created project came to be).
-        session = backend_for(config).open_project(
+        backend = backend_for(config)
+        session = backend.open_project(
             path, slicer_exe=config.get("slicer_exe"))
+        # The build plate types this slicer's engine honours (verified
+        # per slicer; none means the choice is not offered).
+        session.bed_types = tuple(
+            getattr(backend.texts, "BED_TYPES", ()) or ())
         # Pages deep in the editor name the slicer through the session
         # (the stale banner, the dialog mirrors), the same way
         # stage_source rides on it.
@@ -2008,9 +2061,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if session.stage_setting(key, new):
                     staged += 1
-        return self._staged_redirect(session, f"/project/{tab_id}", staged)
+        note = ""
+        if tab_id == "adhesion" and field("bed_type"):
+            done, note = session.stage_bed_type(field("bed_type"))
+            staged += int(bool(done))
+            if not done:
+                note = ""
+        return self._staged_redirect(session, f"/project/{tab_id}", staged,
+                                     note=note)
 
-    def _staged_redirect(self, session, target, staged):
+    def _staged_redirect(self, session, target, staged, note=""):
         """After staging: normal redirect, or Studio's infill question.
 
         Studio pops its 100%-density dialog the moment the bad
@@ -2019,6 +2079,8 @@ class Handler(BaseHTTPRequestHandler):
         fixing the values by hand) clears it.
         """
         msg = self._staged_msg(staged, session)
+        if note:
+            msg += " " + note
         # A question page states its question itself, so its status
         # line carries only the count - the same words twice, once
         # in the live region and once as the heading, were what Edis
@@ -2278,18 +2340,22 @@ class Handler(BaseHTTPRequestHandler):
             # the plate centre). Translate in and out with the offset.
             (fw, fd), (cx_off, cy_off), readable = \
                 session.object_footprint(o["id"])
-            moved = next((c for c in session.pending
-                          if c["kind"] == "move"
-                          and c["objectid"] == o["id"]), None)
-            base_x, base_y = moved["new"] if moved else (o["x"], o["y"])
+            # The position as it WILL be: a staged tilt or stretch
+            # keeps the centre by moving the item's anchor, so the
+            # anchor comes from the effective placement, not the file.
+            base_x, base_y = webui.placement_anchor(session, o)
             shown_x = f"{base_x - ox + cx_off:g}"
             shown_y = f"{base_y - oy + cy_off:g}"
+            typed_x = (field(f"x__{o['id']}", shown_x) or "").strip()
+            typed_y = (field(f"y__{o['id']}", shown_y) or "").strip()
+            moving = True
             if centre_id == o["id"] and plate:
                 lx = plate[0] / 2 - cx_off
                 ly = plate[1] / 2 - cy_off
+            elif typed_x == shown_x and typed_y == shown_y:
+                # Untouched: whatever is staged stays as it is.
+                moving = False
             else:
-                typed_x = (field(f"x__{o['id']}", shown_x) or "").strip()
-                typed_y = (field(f"y__{o['id']}", shown_y) or "").strip()
                 try:
                     # An untouched field (the text the page showed)
                     # keeps the exact position - rounding in the shown
@@ -2302,7 +2368,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ProjectError(
                         f"The position for {o['name']} must be numbers "
                         "in millimetres.")
-            if session.stage_move(o["id"], lx + ox, ly + oy):
+            if moving and session.stage_move(o["id"], lx + ox, ly + oy):
                 staged += 1
                 if plate:
                     off = webui._off_plate_warning(
@@ -2338,6 +2404,11 @@ class Handler(BaseHTTPRequestHandler):
             rot = field(f"rot__{o['id']}", "0") or "0"
             if session.stage_rotate(o["id"], rot):
                 staged += 1
+            # Tilts about the plate's X and Y axes, the same way.
+            for axis in session.TILT_AXES:
+                tilt = field(f"rot{axis}__{o['id']}", "0") or "0"
+                if session.stage_tilt(o["id"], axis, tilt):
+                    staged += 1
             # Size: only an actually edited field stages (string
             # comparison against what the page showed, so float noise
             # never re-stages an untouched object).
@@ -2345,8 +2416,63 @@ class Handler(BaseHTTPRequestHandler):
             base = field(f"basescale__{o['id']}")
             if size and size != base and session.stage_scale(o["id"], size):
                 staged += 1
+            staged += self._post_axis_sizes(session, o, field)
         return self._redirect("/project/placement",
                               msg=self._staged_msg(staged, session) + warning)
+
+    @staticmethod
+    def _post_axis_sizes(session, o, field):
+        """The width, depth and height fields of one object: each takes
+        millimetres or a percentage of its shown size ("150%"). With
+        "keep proportions" ticked, one changed size scales the whole
+        object instead. Returns how many changes were staged."""
+        oid = o["id"]
+        targets = []
+        for axis in "xyz":
+            typed = (field(f"size{axis}__{oid}") or "").strip()
+            shown = (field(f"basesize{axis}__{oid}") or "").strip()
+            if not typed or typed == shown:
+                targets.append(None)
+                continue
+            try:
+                shown_mm = float(shown)
+                if typed.endswith("%"):
+                    target = shown_mm * float(typed[:-1].strip()) / 100.0
+                else:
+                    target = float(typed.replace("mm", "").strip())
+            except ValueError:
+                raise ProjectError(
+                    f"The {axis.upper()} size of {o['name']} must be a "
+                    "number of millimetres, or a percentage such as "
+                    "150%.")
+            targets.append((target, shown_mm))
+        changed = [(i, t) for i, t in enumerate(targets) if t is not None]
+        if not changed:
+            return 0
+        if field(f"keepprop__{oid}"):
+            if len(changed) > 1:
+                raise ProjectError(
+                    f"With keep proportions ticked, change only one of "
+                    f"the sizes of {o['name']} - the others follow.")
+            _i, (target, shown_mm) = changed[0]
+            if target <= 0 or shown_mm <= 0:
+                raise ProjectError(
+                    f"The size of {o['name']} must be more than 0 mm.")
+            facts = session.object_transform_facts(oid)
+            staged_scale = next((c for c in session.pending
+                                 if c["kind"] == "scale"
+                                 and c["objectid"] == oid), None)
+            now = (float(str(staged_scale["new"]).rstrip("%"))
+                   if staged_scale else
+                   facts["scale_percent"] if facts else None)
+            if not now:
+                raise ProjectError(
+                    f"The current size of {o['name']} could not be "
+                    "read, so it cannot be scaled here.")
+            return int(bool(session.stage_scale(
+                oid, now * target / shown_mm)))
+        return int(bool(session.stage_stretch(
+            oid, tuple(t[0] if t else None for t in targets))))
 
     def _post_object_ops(self, session, field):
         """Copies, removal, adding a model file, and the arrange that

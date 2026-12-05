@@ -16,6 +16,22 @@ SHORTCUTS = {
 
 EXE_EXAMPLE = "C:\\Program Files\\AnycubicSlicerNext\\AnycubicSlicerNext.exe"
 
+# The build plate types Anycubic Slicer Next's engine honours, as
+# (curr_bed_type value, words, the filament's bed temperature key).
+# Verified 2026-12-05 by slicing with each value and reading the bed
+# temperature from the G-code; any other name is quietly sliced as the
+# project's own plate, so only these are offered.
+BED_TYPES = (
+    ("Textured PEI Plate", "Textured PEI plate", "textured_plate_temp"),
+    ("High Temp Plate", "Smooth PEI plate (High Temp plate)",
+     "hot_plate_temp"),
+    ("Supertack Plate", "Cool Plate SuperTack", "supertack_plate_temp"),
+    ("Cool Plate", "Cool plate", "cool_plate_temp"),
+    ("Textured Cool Plate", "Textured cool plate",
+     "textured_cool_plate_temp"),
+    ("Engineering Plate", "Engineering plate", "eng_plate_temp"),
+)
+
 
 def slice_and_send_html(name):
     return (f"{name} opens with this project. Press <kbd>Ctrl+R</kbd> "

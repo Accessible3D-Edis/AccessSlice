@@ -26,6 +26,7 @@ import geometry
 from version import VERSION
 import step_mesh
 import toolpath
+import updater
 import viewport
 # The settings catalog is reached through session.catalog: each
 # backend brings its own (Bambu's for the Orca family,
@@ -529,32 +530,141 @@ id="usage-no">No, thank you</button></form>
 """
 
 
-def update_notice(found):
+def update_notice(found, in_app=None, download=None):
     """The Home page's "a newer version is out" section.
-    found: (version, url, notes) from online.update_available."""
+    found: (version, url, notes) from online.update_available;
+    in_app: (version, sha256, notes) from updater.offer when the
+    installer can be downloaded and installed from here; download:
+    the snapshot of this run's download, if one was started."""
     version, _url, notes = found
     notes_html = f"<p>{esc(notes)}</p>" if notes else ""
+    browser = _button_form(
+        '/update/open',
+        f'Download AccessSlice {version} (opens your browser)',
+        cls='' if in_app else 'primary')
+    if in_app and download and download["version"] == version:
+        if download["status"] == "ready":
+            action = (f'<p>The new version is downloaded and checked.</p>'
+                      f'<p><a class="button primary" href="/update">'
+                      f'Install AccessSlice {esc(version)}</a></p>')
+        elif download["status"] == "downloading":
+            action = (f'<p><a class="button primary" href="/update">'
+                      f'Downloading - follow the progress</a></p>')
+        else:
+            action = (f'<p>The last download failed: '
+                      f'{esc(download["error"])}.</p>'
+                      + _button_form('/update/download',
+                                     'Try the download again',
+                                     cls='primary') + browser)
+    elif in_app:
+        action = (_button_form('/update/download',
+                               f'Download and install AccessSlice '
+                               f'{version}', cls='primary')
+                  + '<p class="hint">AccessSlice downloads the installer, '
+                  'checks it, and asks before installing. Or use the '
+                  'web page:</p>' + browser)
+    else:
+        action = browser
     return f"""
 <section class="update-notice" aria-labelledby="update-heading">
 <h2 id="update-heading">AccessSlice {esc(version)} is available</h2>
 <p>You have version {esc(VERSION)}. Installing the new version keeps
 your settings.</p>
 {notes_html}
-{_button_form('/update/open', f'Download AccessSlice {version} (opens your browser)', cls='primary')}
+{action}
 </section>
 """
 
 
+def render_update(offer, download, unsaved=False, msg=None):
+    """The update page: the download's progress, then the question
+    "Install now?" (asked for by Edis 2026-12-05), or why it failed.
+    offer: (version, sha256, notes) or None; download: the snapshot of
+    this run's download or None; unsaved: an open project has staged
+    changes that installing would lose."""
+    if offer is None:
+        body = """
+<h1>No update to install</h1>
+<p>AccessSlice has no newer version to install from here right now.
+The Home page announces one when the daily update check finds it.</p>
+<p><a class="button" href="/">Back to Home</a></p>"""
+        return page("Update", body, msg=msg)
+    version = offer[0]
+    snap = download if download and download["version"] == version else None
+    if snap is None:
+        body = f"""
+<h1>Update to AccessSlice {esc(version)}</h1>
+<p>The download has not started yet.</p>
+{_button_form('/update/download', f'Download AccessSlice {version}', cls='primary')}
+<p><a class="button" href="/">Back to Home</a></p>"""
+        return page("Update", body, msg=msg)
+    if snap["status"] == "downloading":
+        body = f"""
+<h1>Downloading AccessSlice {esc(version)}</h1>
+<p>The installer comes from AccessSlice's official GitHub release.
+When it is complete, AccessSlice checks it and asks whether to install
+it now. You can keep working meanwhile and come back to this page from
+Home.</p>
+<p id="update-line" aria-live="polite">{esc(updater.progress_words(snap))}</p>
+<p><a class="button" href="/update">Check progress</a>
+<a class="button" href="/">Back to Home</a></p>"""
+        return page("Downloading the update", body, msg=msg)
+    if snap["status"] == "failed":
+        body = f"""
+<h1>The update could not be downloaded</h1>
+<p>{esc(snap['error'][:1].upper() + snap['error'][1:])}.</p>
+<p>Nothing was installed and AccessSlice is unchanged.</p>
+{_button_form('/update/download', 'Try the download again', cls='primary')}
+{_button_form('/update/open', f'Open the download page in your browser instead')}
+<p><a class="button" href="/">Back to Home</a></p>"""
+        return page("Update failed", body, msg=msg)
+    unsaved_html = ("<p><strong>An open project has changes that are not "
+                    "saved yet. Save them first (Save all changes), or "
+                    "they are lost when AccessSlice closes.</strong></p>"
+                    if unsaved else "")
+    body = f"""
+<h1 tabindex="-1" autofocus>AccessSlice {esc(version)} is downloaded -
+install it now?</h1>
+<p>The download is checked: its fingerprint matches the one published
+for version {esc(version)}.</p>
+<p>Installing closes AccessSlice. The installer shows a small progress
+window and asks no questions; when it is done, AccessSlice starts
+again by itself, with your settings and projects as they are. It
+takes about a minute.</p>
+{unsaved_html}
+<div class="actions">
+{_button_form('/update/install', 'Yes, install now', cls='primary')}
+<a class="button" href="/">Not now</a>
+</div>
+<p class="hint">"Not now" keeps the download: the Home page offers
+the install until you choose it.</p>"""
+    return page("Install the update?", body, msg=msg)
+
+
+def render_installing(version):
+    """The last page before AccessSlice closes for the installer."""
+    body = f"""
+<h1>Installing AccessSlice {esc(version)}</h1>
+<p>AccessSlice closes in a moment so the installer can replace it.
+The installer shows its progress in a small window. When it is done,
+AccessSlice starts again by itself.</p>
+<p>If AccessSlice has not come back after two minutes, start it from
+the Start menu.</p>"""
+    return page("Installing the update", body)
+
+
 def render_home(config, recents, msg=None, slicer_name="your slicer",
                 coffee=False, printer=False, control=False,
-                usage_question=False, update=None):
+                usage_question=False, update=None, in_app=None,
+                download=None):
     """Screen 2 - home. recents: list of (path, display_line);
     coffee: show the monthly buy-me-a-coffee pop-up; printer: the active
     slicer's printer can be asked directly (the Printer status page
     is offered, so a running print can be followed after a restart);
     usage_question: ask the one-time usage-statistics question (never
     together with the coffee pop-up); update: (version, url, notes)
-    of a newer AccessSlice to announce, or None."""
+    of a newer AccessSlice to announce, or None; in_app and download:
+    see update_notice."""
     printer_html = (
         '<li><a href="/printer"><strong>Printer status</strong> What your '
         "printer is doing right now - progress and time left of a running "
@@ -591,7 +701,7 @@ any time under <a href="/setup">Settings</a>.</p>
 <a class="button" href="/files">Open a project file</a>
 </div>
 </div>
-{update_notice(update) if update else ""}
+{update_notice(update, in_app, download) if update else ""}
 {coffee_dialog() if coffee else ""}
 {usage_dialog() if usage_question and not coffee else ""}
 {recent_html}
@@ -1274,6 +1384,44 @@ def _control_html(key, value, control, options, field_name=None,
             f'value="{esc(str(value))}" size="20"{inputmode}{described}>')
 
 
+def _bed_type_row(session):
+    """The build plate type chooser at the top of the Adhesion tab:
+    only the plate types this slicer's engine is verified to honour,
+    each with the bed temperature every filament gets on it. Empty
+    when the project or slicer has no such choice (PrusaSlicer)."""
+    choices = (session.bed_type_choices()
+               if hasattr(session, "bed_type_choices") else [])
+    if not choices:
+        return ""
+    key = session.BED_TYPE_KEY
+    value = str(session.effective_setting(key))
+    opts = []
+    if not any(v == value for v, _w, _t in choices):
+        opts.append(f'<option value="" selected>Current: {esc(value)} '
+                    "(keep it)</option>")
+    for v, words, temps in choices:
+        sel = " selected" if v == value else ""
+        opts.append(f'<option value="{esc(v)}"{sel}>{esc(words)} - bed '
+                    f"{esc(session.bed_temperature_words(temps))}"
+                    "</option>")
+    staged = any(c["kind"] == "setting" and c["key"] == key
+                 for c in session.pending)
+    staged_note = (' <span class="staged">changed, not saved yet</span>'
+                   if staged else "")
+    return f"""
+<div class="setting-row">
+  <label for="f-bed_type">Build plate type{staged_note}</label>
+  <p class="hint" id="h-bed_type">The plate you print on. The bed
+     temperature follows from it: each filament has its own temperature
+     for each plate type, read out in the list. Choose the plate that
+     is on the printer.
+     <span class="raw-key">Setting key: {esc(key)}</span></p>
+  <select id="f-bed_type" name="bed_type" aria-describedby="h-bed_type">
+    {"".join(opts)}
+  </select>
+</div>"""
+
+
 def render_curated_tab(session, tab_id, entries, msg=None):
     """Quality / Strength / Support / Adhesion: a form of curated settings."""
     rows = []
@@ -1308,6 +1456,8 @@ def render_curated_tab(session, tab_id, entries, msg=None):
      <span class="raw-key">Setting key: {esc(key)}</span></p>
   {widget}
 </div>""")
+    if tab_id == "adhesion":
+        rows.insert(0, _bed_type_row(session))
     inner = f"""
 <form method="post" action="/project/{tab_id}">
   {''.join(rows)}
@@ -1890,6 +2040,51 @@ percentage. Your answer is staged like any other change.</p>
                 msg=msg, project=session.path.name)
 
 
+def placement_anchor(session, o):
+    """The item anchor (translation X, Y) of an object as it will be
+    once the staged changes are saved - a staged tilt or stretch moves
+    the anchor to keep the object's centre where it is. Falls back to
+    a staged move, then to the file's own position."""
+    nums = session.effective_item_nums(o["id"], shift=False)
+    if nums:
+        return nums[9], nums[10]
+    staged = next((c for c in session.pending
+                   if c["kind"] == "move" and c["objectid"] == o["id"]),
+                  None)
+    return staged["new"] if staged else (o["x"], o["y"])
+
+
+def _axis_size_html(session, o):
+    """The width, depth and height fields of one object (millimetres
+    or a percentage), with the keep-proportions box. Empty when the
+    mesh cannot be read - the percent field still works then."""
+    size = session.object_size(o["id"])
+    if not size:
+        return ""
+    oid = esc(o["id"])
+    rows = []
+    for axis, word, value in zip("xyz", ("Width (X)", "Depth (Y)",
+                                         "Height (Z)"), size):
+        shown = f"{value:.2f}"
+        rows.append(f"""
+  <div class="setting-row">
+    <label for="f-size{axis}__{oid}">{word} in millimetres (now
+    {shown} mm; type millimetres, or a percentage such as 150%)</label>
+    <input type="text" inputmode="decimal" id="f-size{axis}__{oid}"
+           name="size{axis}__{oid}" value="{shown}" size="10">
+    <input type="hidden" name="basesize{axis}__{oid}" value="{shown}">
+  </div>""")
+    return f"""
+  <p>Size along the plate's directions, as the object lies now:
+  {size[0]:.1f} mm wide, {size[1]:.1f} mm deep and {size[2]:.1f} mm
+  high. A changed width, depth or height changes only that direction,
+  unless you tick keep proportions.</p>
+  {''.join(rows)}
+  <label class="radio-row"><input type="checkbox"
+    name="keepprop__{oid}" value="1"> Keep proportions: a changed
+    width, depth or height scales the whole object</label>"""
+
+
 def render_placement_tab(session, msg=None):
     """Placement: object positions in words plus editable X/Y fields.
 
@@ -1912,10 +2107,7 @@ def render_placement_tab(session, msg=None):
     origins = {p["id"]: session.plate_origin(p["id"]) for p in plates}
 
     def object_fieldset(o):
-        staged = next((c for c in session.pending
-                       if c["kind"] == "move" and c["objectid"] == o["id"]),
-                      None)
-        x, y = staged["new"] if staged else (o["x"], o["y"])
+        x, y = placement_anchor(session, o)
         # Show positions in the object's own plate's coordinates.
         origin = origins.get(plate_of.get(o["id"])) or (0.0, 0.0)
         # ...and as the model's real centre, not the item's anchor
@@ -1949,12 +2141,17 @@ def render_placement_tab(session, msg=None):
                                 f"makes it {after:.1f} degrees.")
             else:
                 rot_now = ("This object carries a 3D rotation (from the "
-                           "slicer, or from auto-orient); the rotate "
+                           "slicer, a tilt or auto-orient); the rotate "
                            "field below still turns it further around "
                            "the vertical axis.")
                 if staged_rot:
                     rot_now += (f" A turn by {staged_rot['degrees']:g} "
                                 "degrees is staged, not saved.")
+            for tilt in session.pending:
+                if tilt["kind"] == "tilt" and tilt["objectid"] == o["id"]:
+                    rot_now += (f" A tilt of {tilt['degrees']:g} degrees "
+                                f"around the {tilt['axis'].upper()} axis "
+                                "is staged, not saved.")
             if session.orient_is_drop(o["id"]):
                 rot_now += (" Setting it down onto the plate is staged, "
                             "not saved.")
@@ -1972,22 +2169,45 @@ def render_placement_tab(session, msg=None):
                             f"{facts['scale_percent']:.1f}).")
             else:
                 size_now = f"{facts['scale_percent']:.1f}"
+            if any(c["kind"] == "stretch" and c["objectid"] == o["id"]
+                   for c in session.pending):
+                rot_now += (" A change of its width, depth or height is "
+                            "staged, not saved.")
             oid = esc(o["id"])
             transform_html = f"""
   <p>{esc(rot_now)}</p>
   <div class="setting-row">
-    <label for="f-rot__{oid}">Rotate by degrees (counterclockwise seen
-    from above; 0 means no change)</label>
+    <label for="f-rot__{oid}">Rotate by degrees around the vertical Z
+    axis (counterclockwise seen from above; 0 means no change)</label>
     <input type="text" inputmode="decimal" id="f-rot__{oid}"
            name="rot__{oid}" value="0" size="10">
   </div>
   <div class="setting-row">
-    <label for="f-scale__{oid}">Size in percent of the imported model
-    (currently {esc(size_now)}; 100 is the original size)</label>
+    <label for="f-rotx__{oid}">Tilt by degrees around the X axis, the
+    left to right axis (a positive number tips the top toward the
+    front; 0 means no change)</label>
+    <input type="text" inputmode="decimal" id="f-rotx__{oid}"
+           name="rotx__{oid}" value="0" size="10">
+  </div>
+  <div class="setting-row">
+    <label for="f-roty__{oid}">Tilt by degrees around the Y axis, the
+    front to back axis (a positive number tips the top toward the
+    right; 0 means no change)</label>
+    <input type="text" inputmode="decimal" id="f-roty__{oid}"
+           name="roty__{oid}" value="0" size="10">
+  </div>
+  <p class="hint">A tilt turns the object about its own centre and
+  keeps it resting on the plate. Parts that hang over after a tilt
+  usually need supports (Support tab).</p>
+  <div class="setting-row">
+    <label for="f-scale__{oid}">Size in percent of the imported model,
+    all directions together (currently {esc(size_now)}; 100 is the
+    original size)</label>
     <input type="text" inputmode="decimal" id="f-scale__{oid}"
            name="scale__{oid}" value="{esc(size_now)}" size="10">
     <input type="hidden" name="basescale__{oid}" value="{esc(size_now)}">
-  </div>"""
+  </div>
+  {_axis_size_html(session, o)}"""
         replate_html = ""
         current_pid = plate_of.get(o["id"])
         staged_new = next((c for c in session.pending

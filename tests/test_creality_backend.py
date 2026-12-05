@@ -9,12 +9,14 @@ import shutil
 import sys
 import time
 import unittest
+import zipfile
 
 import support
 
 import backends
 import creality_compat
 import creality_engine
+import creality_lan
 
 SPECIMEN = (support.REPO_ROOT / "testdata"
             / "dodecagon-plant-cover-saved-from-creality-print.3mf")
@@ -251,6 +253,94 @@ class TestEngine(unittest.TestCase):
         job.cancel()
         job.wait(30)
         self.assertEqual(job.status, "cancelled")
+
+
+class TestCreality73Engine(unittest.TestCase):
+    """Creality Print 7.3.3 (2026-12-01) dropped --export-3mf; it
+    slices headless only with --cli and writes plain plate_N.gcode.
+    AccessSlice packs that into the .gcode.3mf the rest reads."""
+
+    EXE = r"C:\Program Files\Creality\Creality Print 7.0\CrealityPrint.exe"
+
+    def setUp(self):
+        self.sandbox = support.make_sandbox()
+        self.addCleanup(shutil.rmtree, self.sandbox, ignore_errors=True)
+        self.project = self.sandbox / "dodecagon.3mf"
+        shutil.copy2(SPECIMEN, self.project)
+        self.cli = support.make_fake_creality_cli_engine(self.sandbox)
+        self.old = support.make_fake_creality_engine(self.sandbox)
+        self.addCleanup(setattr, creality_engine, "build_command",
+                        creality_engine.build_command)
+        self.addCleanup(setattr, creality_engine, "build_cli_command",
+                        creality_engine.build_cli_command)
+
+    def _patch(self, cli_behaviour, old_behaviour="success"):
+        cli, old = self.cli, self.old
+        creality_engine.build_cli_command =             lambda exe, project, plate, out_dir:             [sys.executable, str(cli), str(out_dir), cli_behaviour]
+        creality_engine.build_command =             lambda exe, project, plate, out:             [sys.executable, str(old), out, old_behaviour]
+
+    def test_the_real_command_shape(self):
+        cmd = creality_engine.build_cli_command(
+            self.EXE, "p.3mf", 2, "C:\run\plates")
+        self.assertEqual(cmd[1:], ["--cli", "--slice", "2", "--outputdir",
+                                   "C:\run\plates", "--need-gcode-file",
+                                   "p.3mf"])
+
+    def test_only_creality_print_gets_the_new_form(self):
+        self.assertTrue(creality_engine.uses_cli_form(self.EXE))
+        self.assertFalse(creality_engine.uses_cli_form(
+            r"C:\Program Files\OrcaSlicer\orca-slicer.exe"))
+        self.assertFalse(creality_engine.uses_cli_form(
+            r"C:\Program Files\AnycubicSlicerNext\AnycubicSlicerNext.exe"))
+
+    def test_plain_gcode_becomes_the_usual_sliced_file(self):
+        self._patch("ok")
+        job = creality_engine.SliceJob(self.EXE, self.project)
+        job.wait(30)
+        self.assertEqual(job.status, "done", job.report)
+        self.assertTrue(job.cli_form)
+        r = job.report
+        self.assertEqual(r["total_time_s"], 9962.0)
+        self.assertAlmostEqual(r["total_grams"], 136.82)
+        self.assertEqual([f["slot"] for f in r["plates"][0]["filaments"]],
+                         [1, 2])
+        self.assertEqual([o["name"] for o in r["plates"][0]["objects"]],
+                         ["Dodecagon_plant_cover.stl"])
+        out = job.output_file()
+        with zipfile.ZipFile(out) as z:
+            names = z.namelist()
+            self.assertIn("Metadata/plate_1.gcode", names)
+            self.assertIn("3D/3dmodel.model", names)
+        name, data = creality_lan.extract_gcode(out)
+        self.assertIn(b"G28", data)
+        self.assertFalse((job.out_dir / creality_engine.PLATES_DIR).exists())
+
+    def test_an_older_creality_print_is_asked_the_old_way(self):
+        self._patch("refused", "success")
+        job = creality_engine.SliceJob(self.EXE, self.project)
+        job.wait(30)
+        self.assertEqual(job.status, "done", job.report)
+        self.assertFalse(job.cli_form)
+        self.assertEqual(job.report["total_time_s"], 10111.0)
+
+    def test_a_refusal_is_told_in_the_engines_words(self):
+        self._patch("fail")
+        job = creality_engine.SliceJob(self.EXE, self.project)
+        job.wait(30)
+        self.assertEqual(job.status, "failed")
+        self.assertIn("Nothing to be sliced", job.report["error_string"])
+
+    def test_success_without_gcode_fails_honestly(self):
+        self._patch("silent")
+        job = creality_engine.SliceJob(self.EXE, self.project)
+        job.wait(30)
+        self.assertEqual(job.status, "failed")
+        self.assertIn("could not be collected", job.report["error_string"])
+
+    def test_durations_in_words(self):
+        self.assertEqual(creality_engine.parse_duration("2h 46m 2s"), 9962)
+        self.assertEqual(creality_engine.parse_duration("1d 1m"), 86460)
+        self.assertEqual(creality_engine.parse_duration("soon"), 0)
 
 
 class TestLan(unittest.TestCase):

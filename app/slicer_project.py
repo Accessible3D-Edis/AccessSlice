@@ -52,6 +52,7 @@ class ProjectSession:
 
     Staged changes live in self.pending, a list of dicts. Each has:
       kind   - "setting" | "preset" | "move" | "rotate" | "scale" |
+               "tilt" | "stretch" |
                "orient" | "replate" | "extruder" | "object_setting" |
                "filament_map"
       label  - plain-language description for the review screen
@@ -683,6 +684,83 @@ class ProjectSession:
         )
         return True
 
+    # The build plate type is one project value; the bed temperature it
+    # leads to comes from each filament's own key for that plate type.
+    BED_TYPE_KEY = "curr_bed_type"
+    bed_types = ()      # set by the server from the slicer's texts
+
+    def bed_type_choices(self):
+        """[(value, words, temperatures)] of the build plate types
+        this project can be switched to: the slicer's verified list,
+        limited to types whose filament temperature key the project
+        has. temperatures: one string per filament ("0" means that
+        filament has no bed temperature for this plate - the slicer
+        refuses to slice it there). Empty when the choice cannot be
+        offered."""
+        if self.BED_TYPE_KEY not in self.settings:
+            return []
+        choices = []
+        for value, words, temp_key in self.bed_types:
+            temps = self.settings.get(temp_key)
+            if temps is None:
+                continue
+            if not isinstance(temps, list):
+                temps = [temps]
+            choices.append((value, words, [str(t) for t in temps]))
+        return choices
+
+    def _per_filament(self, values):
+        """A per-filament list split into one block per filament (a
+        list can hold k values per filament, one per nozzle variant)."""
+        n = self.filament_count()
+        if n > 0 and values and len(values) % n == 0:
+            k = len(values) // n
+            return [values[i * k:(i + 1) * k] for i in range(n)]
+        return [[v] for v in values]
+
+    def bed_temperature_words(self, temps):
+        """'55 degrees C for filament 1, 70 for filament 2' - the bed
+        temperature each filament gets on a plate type."""
+        parts = []
+        for i, block in enumerate(self._per_filament(temps)):
+            used = [t for t in block if t.strip() not in ("", "0")]
+            parts.append(f"filament {i + 1}: "
+                         + (f"{used[0]} degrees C" if used
+                            else "not suitable"))
+        return "; ".join(parts)
+
+    def stage_bed_type(self, value):
+        """Stage a new build plate type (one of bed_type_choices).
+        Returns (staged, note): note names the filaments objects print
+        with that have no bed temperature for that plate."""
+        choices = {v: (w, t) for v, w, t in self.bed_type_choices()}
+        if value not in choices:
+            raise ProjectError(
+                "That build plate type is not offered for this project.")
+        staged = self.stage_setting(self.BED_TYPE_KEY, value)
+        words, temps = choices[value]
+        for c in self.pending:
+            if c["kind"] == "setting" and c["key"] == self.BED_TYPE_KEY:
+                c["label"] = "Build plate type"
+        used = set()
+        for o in self.effective_objects():
+            try:
+                used.add(int(o.get("extruder") or 1))
+            except (TypeError, ValueError):
+                used.add(1)
+        unusable = [str(i + 1) for i, block
+                    in enumerate(self._per_filament(temps))
+                    if (i + 1) in used
+                    and all(t.strip() in ("", "0") for t in block)]
+        note = ""
+        if unusable:
+            which = " and ".join(unusable)
+            note = (f"Filament {which} has no bed temperature for the "
+                    f"{words}, so the slicer will refuse to slice "
+                    "objects that use it on this plate. Choose another "
+                    "plate type, or another filament.")
+        return staged, note
+
     def stage_move(self, objectid, x, y):
         """Stage a new centre position (mm) for one object."""
         objs = {o["id"]: o for o in self.objects()}
@@ -775,6 +853,21 @@ class ProjectSession:
             # when the mesh was readable.
             if change.get("new_z") is not None:
                 nums[11] = change["new_z"]
+        elif kind in ("tilt", "stretch"):
+            # A turn about the plate's X or Y axis, or a stretch along
+            # the plate's axes, about the object's own centre: M' = M x
+            # Q, the translation moved so the centre stays put
+            # (offset is centre minus translation, staged with the
+            # change), and the bottom kept at its height (new_z).
+            q = change["q"]
+            m = geometry.matmul9(nums[0:9], q)
+            o = change["offset"]
+            oq = geometry.rotate_point(q, o)
+            nums = m + [nums[9] + o[0] - oq[0],
+                        nums[10] + o[1] - oq[1],
+                        nums[11]]
+            if change.get("new_z") is not None:
+                nums[11] = change["new_z"]
         elif kind == "orient":
             # Auto-orient stages the finished 12 numbers outright.
             nums = list(change["nums"])
@@ -800,10 +893,12 @@ class ProjectSession:
             nums[10] = origin[1] + local[1]
         return nums
 
-    def effective_item_nums(self, objectid, skip=None):
+    def effective_item_nums(self, objectid, skip=None, shift=True):
         """The object's 12 transform numbers as they WILL be once the
         currently staged changes are saved (replayed in staging order).
-        skip: optional predicate for pending changes to leave out."""
+        skip: optional predicate for pending changes to leave out.
+        shift=False leaves out the move a planned new plate gives the
+        plate grid (Placement shows positions on the current grid)."""
         nums = self._object_nums(objectid)
         if not nums:
             return None
@@ -812,11 +907,12 @@ class ProjectSession:
         for c in self.pending:
             if c.get("objectid") != objectid or (skip and skip(c)):
                 continue
-            if c["kind"] in ("move", "rotate", "scale", "orient",
-                             "replate", "replate_new"):
+            if c["kind"] in ("move", "rotate", "scale", "tilt",
+                             "stretch", "orient", "replate",
+                             "replate_new"):
                 nums = self._transform_step(c, nums)
                 replated = replated or c["kind"].startswith("replate")
-        if not replated:
+        if not replated and shift:
             # A planned new plate can change the plate grid's column
             # count; objects staying on their plate follow it.
             dx, dy = self._plate_shift(self.plate_of_object(objectid))
@@ -904,6 +1000,147 @@ class ProjectSession:
              "factor": factor, "new_z": new_z,
              "old": f"{current:.1f}%", "new": f"{target:g}%",
              "label": f"Size of {objs[objectid]['name']}"})
+        return True
+
+    # The plate axes a person can tilt an object about, in the words
+    # the Placement tab uses (positive = right-handed, as in the
+    # slicers: X tips the top toward the front, Y toward the right).
+    TILT_AXES = {
+        "x": "the X axis (left to right)",
+        "y": "the Y axis (front to back)",
+    }
+
+    def _about_centre(self, objectid, q, skip):
+        """(offset, new_z) for applying the 9-number q about the
+        object's own centre: offset is the bounding-box centre minus
+        the item translation, new_z the translation height that keeps
+        the bottom where it is now. None, None when the mesh is
+        unreadable (q then works about the item origin, as the
+        vertical-axis rotation always has)."""
+        shape = self.object_shape(objectid)
+        eff = self.effective_item_nums(objectid, skip=skip)
+        if not shape or not eff:
+            return None, None
+        m = eff[0:9]
+        placed = [geometry.rotate_point(m, v) for v in shape[0]]
+        bb = geometry.bbox(placed)
+        offset = ((bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2,
+                  (bb[2] + bb[5]) / 2)
+        mq = geometry.matmul9(m, q)
+        new_bottom = min(geometry.rotate_point(mq, v)[2] for v in shape[0])
+        return offset, bb[2] + eff[11] - new_bottom
+
+    def stage_tilt(self, objectid, axis, degrees):
+        """Stage turning an object by degrees about the plate's X or Y
+        axis, about its own centre, keeping its bottom at the height it
+        has (an object on the plate stays on it). Relative, like the
+        vertical-axis rotation: a newly staged tilt about the same axis
+        replaces the earlier one. Asked for by a user who tilts parts
+        45 degrees to print them with supports (2026-12)."""
+        if axis not in self.TILT_AXES:
+            raise ProjectError(f"Unknown axis {axis!r}.")
+        objs = {o["id"]: o for o in self.objects()}
+        if objectid not in objs:
+            raise ProjectError(f"No object with id {objectid}.")
+        name = objs[objectid]["name"]
+        try:
+            degrees = float(degrees)
+        except (TypeError, ValueError):
+            raise ProjectError(
+                f"The tilt of {name} around the {axis.upper()} axis must "
+                "be a number of degrees.")
+        if not math.isfinite(degrees):
+            raise ProjectError(
+                f"The tilt of {name} must be a number of degrees.")
+        if abs(degrees) < 1e-9 or abs(degrees) % 360 < 1e-9:
+            # 0 is the field's untouched default (see stage_rotate).
+            return False
+        q = geometry.axis_rotation(axis, degrees)
+        offset, new_z = self._about_centre(
+            objectid, q,
+            skip=lambda c: c["kind"] == "tilt" and c.get("axis") == axis)
+        self._replace_pending(
+            lambda c: (c["kind"] == "tilt" and c["objectid"] == objectid
+                       and c.get("axis") == axis),
+            {"kind": "tilt", "objectid": objectid, "axis": axis,
+             "degrees": degrees, "q": q,
+             "offset": offset or (0.0, 0.0, 0.0), "new_z": new_z,
+             "old": "as it lies now",
+             "new": (f"tilted {degrees:g} degrees around the "
+                     f"{axis.upper()} axis"),
+             "label": f"Tilt of {name} around the {axis.upper()} axis"})
+        return True
+
+    def object_size(self, objectid, skip=None):
+        """(width X, depth Y, height Z) in millimetres of the object as
+        it will lie once the staged changes are saved, or None when its
+        mesh is unreadable."""
+        shape = self.object_shape(objectid)
+        eff = self.effective_item_nums(objectid, skip=skip)
+        if not shape or not eff:
+            return None
+        bb = geometry.bbox([geometry.rotate_point(eff[0:9], v)
+                            for v in shape[0]])
+        return (bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2])
+
+    def stage_stretch(self, objectid, targets):
+        """Stage new sizes along the plate's X, Y and Z axes, each on
+        its own: targets is (x, y, z) in millimetres, None for an axis
+        to leave as it is. The object keeps its centre and its bottom
+        height. Replaces an earlier staged stretch, whose factor stays
+        for any axis given as None. Asked for by a user who wanted to
+        change only the height (2026-12)."""
+        objs = {o["id"]: o for o in self.objects()}
+        if objectid not in objs:
+            raise ProjectError(f"No object with id {objectid}.")
+        name = objs[objectid]["name"]
+        old = next((c for c in self.pending if c["kind"] == "stretch"
+                    and c["objectid"] == objectid), None)
+
+        def no_stretch(c):
+            return c["kind"] == "stretch"
+
+        base = self.object_size(objectid, skip=no_stretch)
+        if base is None:
+            raise ProjectError(
+                f"The shape of {name} could not be read from the file, so "
+                "its size along one axis cannot be changed here. The size "
+                "in percent still works.")
+        factors = []
+        for i, (target, axis) in enumerate(zip(targets, "XYZ")):
+            if target is None:
+                factors.append(old["factors"][i] if old else 1.0)
+                continue
+            try:
+                target = float(target)
+            except (TypeError, ValueError):
+                raise ProjectError(
+                    f"The {axis} size of {name} must be a number of "
+                    "millimetres (or a percentage such as 150%).")
+            if not math.isfinite(target) or target <= 0:
+                raise ProjectError(
+                    f"The {axis} size of {name} must be more than 0 mm.")
+            if base[i] < 1e-6:
+                raise ProjectError(
+                    f"{name} is flat along {axis}, so it cannot be "
+                    f"stretched along {axis}.")
+            factors.append(target / base[i])
+        if all(abs(f - 1.0) < 1e-4 for f in factors):
+            self.pending = [c for c in self.pending
+                            if not (c["kind"] == "stretch"
+                                    and c["objectid"] == objectid)]
+            return False
+        q = geometry.axis_scaling(*factors)
+        offset, new_z = self._about_centre(objectid, q, skip=no_stretch)
+        new_size = [b * f for b, f in zip(base, factors)]
+        self._replace_pending(
+            lambda c: c["kind"] == "stretch" and c["objectid"] == objectid,
+            {"kind": "stretch", "objectid": objectid,
+             "factors": factors, "q": q,
+             "offset": offset or (0.0, 0.0, 0.0), "new_z": new_z,
+             "old": "{:.2f} by {:.2f} by {:.2f} mm".format(*base),
+             "new": "{:.2f} by {:.2f} by {:.2f} mm".format(*new_size),
+             "label": f"Size of {name} along X, Y and Z"})
         return True
 
     # The sides a person can ask to have facing down (stage_orient's
@@ -2122,7 +2359,8 @@ class ProjectSession:
                     model_xml, ms_xml, change, slot_to_id)
             elif change["kind"] == "preset":
                 self._apply_preset(settings, diff, n, change)
-            elif change["kind"] in ("move", "rotate", "scale", "orient"):
+            elif change["kind"] in ("move", "rotate", "scale", "tilt",
+                                    "stretch", "orient"):
                 model_xml = self._apply_transform_change(model_xml, change)
             elif change["kind"] == "extruder":
                 ms_xml = self._apply_extruder(ms_xml, change)
@@ -2474,8 +2712,10 @@ class ProjectSession:
     def _register_diff(self, diff, n, change):
         """Register one changed key in the right diff slot(s)."""
         key = change["key"]
-        if key == "different_settings_to_system":
-            return  # editing the bookkeeping itself, hands off
+        if key in ("different_settings_to_system", self.BED_TYPE_KEY):
+            # The bookkeeping itself, hands off; the build plate type
+            # belongs to the project, not to any preset.
+            return
         scope = self.scope_of(key)
         if scope == "machine":
             diff[n + 1].add(key)
