@@ -287,6 +287,7 @@ class EndToEndTests(unittest.TestCase):
             "filaments": "Nozzle temperature",
             "presets": "Bambu Lab H2C 0.4 nozzle",
             "placement": "blind-Benchy.stl",
+            "layers": "After this height (mm)",
             "all": "printer_settings_id",
             "review": "",
             "backups": "No backups yet",
@@ -505,6 +506,46 @@ class EndToEndTests(unittest.TestCase):
         _s, headers, _b = post("/project/adhesion",
                                bed_type="Glass Plate")
         self.assertIn("Problem", location_of(headers))
+        session.pending.clear()
+
+    def test_25e_pause_and_filament_change_through_the_form(self):
+        session = server.state["session"]
+        session.pending.clear()
+        # Check: described, nothing staged.
+        _s, headers, _b = post("/project/layers", plate="1", what="pause",
+                               height="10", check="1")
+        location = location_of(headers)
+        self.assertTrue(location.startswith("/project/layers?"))
+        self.assertEqual(session.pending, [])
+        _s, _h, body = get(headers["Location"].split("#")[0])
+        self.assertIn("What happens after 10 mm", body)
+        self.assertIn("pauses after layer 50 of 384", body)
+        self.assertEqual(session.pending, [])
+        # Add, with a comma as the decimal point.
+        _s, headers, _b = post("/project/layers", plate="1", what="pause",
+                               height="10,0", add="1")
+        self.assertIn("Added on plate 1", location_of(headers))
+        self.assertEqual(session.pending[0]["source"], "/project/layers")
+        _s, headers, _b = post("/project/layers", plate="1",
+                               what="change", height="20", filament="4",
+                               add="1")
+        self.assertIn("filament 4", location_of(headers))
+        self.assertEqual(len(session.pending), 2)
+        # A refused one says why and keeps what was typed.
+        _s, headers, _b = post("/project/layers", plate="1",
+                               what="change", height="30", filament="4",
+                               add="1")
+        self.assertIn("Problem", location_of(headers))
+        self.assertIn("height=30", location_of(headers))
+        # Remove a staged one.
+        _s, headers, _b = post("/project/layers", plate="1", remove="10.2")
+        self.assertIn("taken away", location_of(headers))
+        self.assertEqual(len(session.pending), 1)
+        # The opening finder.
+        status, _h, body = get("/project/layers?openings=1")
+        self.assertEqual(status, 200)
+        self.assertIn("Where an opening gets covered", body)
+        self.assertIn("Pause after 10.00 mm", body)
         session.pending.clear()
 
     def test_26_object_settings_page_renders_and_guards_bad_ids(self):

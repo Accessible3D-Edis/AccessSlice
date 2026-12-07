@@ -838,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
                 session, self._preset_view(session, config), msg=msg))
         if tab == "placement":
             return self._send_html(webui.render_placement_tab(session, msg=msg))
+        if tab == "layers":
+            return self._get_layers(session, msg)
         if tab == "all":
             q = self._query().get("q", [""])[0]
             return self._send_html(webui.render_all_tab(session, q, msg=msg))
@@ -1264,6 +1266,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._post_presets(session, field)
         if parts[1] == "placement":
             return self._post_placement(session, form, field)
+        if parts[1] == "layers":
+            return self._post_layers(session, field)
 
         self._redirect("/project/quality")
 
@@ -2420,6 +2424,86 @@ class Handler(BaseHTTPRequestHandler):
         return self._redirect("/project/placement",
                               msg=self._staged_msg(staged, session) + warning)
 
+    def _get_layers(self, session, msg):
+        """The Pauses and filament changes tab: with ?plate=&height=
+        a checked height's description (nothing staged), with
+        ?openings=<plate> the heights where an opening gets covered."""
+        query = self._query()
+
+        def q(name):
+            return query.get(name, [""])[0].strip()
+
+        check = openings = None
+        if getattr(session, "supports_layer_events", False):
+            plates = {p["id"] for p in session.plates()}
+            if q("plate") in plates and q("height"):
+                check = {"plate": q("plate"), "height": q("height"),
+                         "what": q("what"), "filament": q("filament")}
+                try:
+                    check["lines"] = self._describe_height(
+                        session, check)
+                except ProjectError as e:
+                    msg = f"Problem: {e}"
+            if q("openings") in plates:
+                openings = {"plate": q("openings"),
+                            "found": session.covered_heights(
+                                q("openings"))}
+                n = len(openings["found"])
+                msg = msg or (
+                    f"Plate {q('openings')}: {n} height"
+                    f"{'s' if n != 1 else ''} found where an opening "
+                    "gets covered." if n else
+                    f"Plate {q('openings')}: no opening gets covered.")
+        return self._send_html(webui.render_layers_tab(
+            session, check=check, openings=openings, msg=msg))
+
+    @staticmethod
+    def _describe_height(session, check):
+        """What an event after check["height"] would do - staged on a
+        throwaway copy of the pending list, so nothing stays staged."""
+        saved = list(session.pending)
+        try:
+            return session.stage_layer_event(
+                check["plate"], check["what"] or "pause",
+                check["height"], check.get("filament") or None)
+        finally:
+            session.pending = saved
+
+    def _post_layers(self, session, field):
+        plate = field("plate")
+        target = "/project/layers"
+        if field("remove"):
+            try:
+                title = session.stage_layer_event_removal(
+                    plate, field("remove"))
+            except ProjectError as e:
+                return self._redirect(target, msg=f"Problem: {e}")
+            return self._redirect(target, msg=(
+                f"Plate {plate}: {title} taken away. "
+                + self._staged_msg(1, session, advice=False)
+                if session.pending else
+                f"Plate {plate}: {title} taken away; nothing is waiting."))
+        what = field("what", "pause")
+        height = field("height").replace(",", ".")
+        filament = field("filament") if what == "change" else None
+        if field("check"):
+            query = urllib.parse.urlencode(
+                {"plate": plate, "what": what, "height": height,
+                 "filament": filament or ""})
+            return self._redirect(f"{target}?{query}#check-{plate}")
+        try:
+            lines = session.stage_layer_event(plate, what, height,
+                                              filament)
+        except ProjectError as e:
+            query = urllib.parse.urlencode(
+                {"plate": plate, "what": what, "height": height,
+                 "filament": filament or ""})
+            return self._redirect(f"{target}?{query}",
+                                  msg=f"Problem: {e}")
+        return self._redirect(target, msg=(
+            f"Added on plate {plate}, not saved yet. " + " ".join(lines)
+            + " " + self._staged_msg(1, session, advice=False)))
+
     @staticmethod
     def _post_axis_sizes(session, o, field):
         """The width, depth and height fields of one object: each takes
@@ -2756,7 +2840,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts[1] in ("setting", "object") and len(parts) == 3:
             return f"/project/{parts[1]}/{parts[2]}"
         pages = {tab_id for tab_id, _name, _entries in tabs}
-        pages |= {"filaments", "flushing", "presets", "placement"}
+        pages |= {"filaments", "flushing", "presets", "placement",
+                  "layers"}
         if parts[1] in pages:
             return f"/project/{parts[1]}"
         return None

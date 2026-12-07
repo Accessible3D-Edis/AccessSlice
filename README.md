@@ -132,7 +132,7 @@ can tell you when a new version is out (see Privacy and safety).
 1. Open the **Releases** page of this project on GitHub:
    https://github.com/Accessible3D-Edis/AccessSlice/releases
 2. Under the newest release, download `AccessSlice-Setup-<version>.exe`
-   (for example `AccessSlice-Setup-1.3.0.exe`).
+   (for example `AccessSlice-Setup-1.4.0.exe`).
 3. Run the downloaded file. The installer is a standard Windows
    installer and reads well with a screen reader. Press Next through
    its pages; the defaults are right for almost everyone.
@@ -292,8 +292,8 @@ is needed once; AccessSlice does the rest from then on.
    is listed newest first.
 
 2. **Edit** on the tabs: Quality, Strength, Support, Speed, Adhesion,
-   Others, Filaments, Printer and presets, Placement, All settings and
-   Backups. Each tab shows the settings that matter most in plain
+   Others, Filaments, Printer and presets, Placement, Pauses and
+   filament changes, All settings and Backups. Each tab shows the settings that matter most in plain
    language, then every other setting on that topic. Changes are
    staged first; the Review page lists them with old and new values,
    and **Save** writes them all, with a backup of the file you started
@@ -305,6 +305,16 @@ is needed once; AccessSlice does the rest from then on.
    down), front, back, left or right. Plates with nothing on them are
    named, with a **Remove the empty plates** button - an empty plate
    can stop the slicer's send.
+
+   On **Pauses and filament changes**, type a height to pause after
+   (to put a magnet, a nut, a coin or an NFC tag into the print) or
+   to change to another filament from (with an AMS it happens by
+   itself). **Check this height** says which layer that is and what is
+   printed just before and after, including whether an opening gets
+   covered by the next layer. **Find the heights where an opening gets
+   covered** lists where a hidden pocket gets its roof, each with a
+   one-press pause. This works for Bambu Studio, OrcaSlicer, Anycubic
+   and Creality Print projects; not yet for PrusaSlicer.
 
    On **Filaments**, the numbers are the project's own filament list,
    not the AMS slots. Which AMS slot feeds each filament is chosen in

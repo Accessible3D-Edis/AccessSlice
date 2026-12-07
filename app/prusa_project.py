@@ -41,6 +41,9 @@ class PrusaProjectSession(ProjectSession):
 
     _OBJECT_META_NOT_SETTINGS = {"name", "extruder"}
     supports_plates = False   # one bed
+    # PrusaSlicer keeps pauses in its own file and shape
+    # (Prusa_Slicer_custom_gcode_per_print_z.xml); not offered yet.
+    supports_layer_events = False
 
     def __init__(self, path, slicer_exe=None):
         super().__init__(path, slicer_exe=slicer_exe,

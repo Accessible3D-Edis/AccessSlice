@@ -32,6 +32,7 @@ import compat  # noqa: E402
 import settings_catalog  # noqa: E402
 import edit_bambu_3mf as engine  # noqa: E402  (path set up just above)
 import geometry  # noqa: E402
+import layer_events  # noqa: E402
 import object_ops  # noqa: E402
 import profiles  # noqa: E402
 
@@ -54,7 +55,7 @@ class ProjectSession:
       kind   - "setting" | "preset" | "move" | "rotate" | "scale" |
                "tilt" | "stretch" |
                "orient" | "replate" | "extruder" | "object_setting" |
-               "filament_map"
+               "filament_map" | "layer_event"
       label  - plain-language description for the review screen
       old / new - values, for showing "from -> to"
       plus kind-specific fields (key, objectid, values...).
@@ -760,6 +761,420 @@ class ProjectSession:
                     "objects that use it on this plate. Choose another "
                     "plate type, or another filament.")
         return staged, note
+
+    # ------------------------------------ pauses and filament changes
+    # A pause or a filament change at a height (layer_events.py has
+    # the file format and what slicing proved). Asked for by a blind
+    # user, 2026-12-07: Bambu Studio offers these only in the Preview's
+    # visual layer slider.
+    supports_layer_events = True
+    PAUSE_GCODE_KEY = "machine_pause_gcode"
+
+    def saved_layer_events(self):
+        """{plate id: {"mode", "events"}} as the file holds them."""
+        raw = self.entries.get(layer_events.ENTRY)
+        try:
+            text = raw.decode("utf-8") if raw else ""
+        except UnicodeDecodeError:
+            text = ""
+        return layer_events.parse(text)
+
+    def layer_events(self, plate_id):
+        """The events of one plate with staged additions and removals
+        applied, lowest first. Each carries staged=True/False. One
+        event per layer, as in the slicer's own slider."""
+        saved = self.saved_layer_events().get(str(plate_id), {})
+        events = [dict(e, staged=False) for e in saved.get("events", [])]
+        for c in self.pending:
+            if c["kind"] != "layer_event" or c["plate"] != str(plate_id):
+                continue
+            events = [e for e in events
+                      if abs(e["top_z"] - c["top_z"]) > 1e-3]
+            if c["action"] == "add":
+                events.append(dict(c["event"], staged=True))
+        return sorted(events, key=lambda e: e["top_z"])
+
+    def _number_setting(self, key, default):
+        value = self.effective_setting(key)
+        if isinstance(value, list):
+            value = value[0] if value else None
+        try:
+            number = float(str(value).replace("mm", "").strip())
+        except (TypeError, ValueError):
+            return default
+        return number if number > 0 else default
+
+    def _placed_mesh(self, objectid):
+        """(vertices placed as the object will lie, with its bottom at
+        height 0, triangles), or None for an unreadable mesh. Cached
+        per placement."""
+        shape = self.object_shape(objectid)
+        eff = self.effective_item_nums(objectid)
+        if not shape or not eff:
+            return None
+        key = ("placed", objectid, tuple(round(n, 6) for n in eff[0:12]))
+        cache = self._preflight_cache
+        if key not in cache:
+            verts = layer_events.placed_vertices(shape[0], eff)
+            bottom = min(v[2] for v in verts)
+            cache[key] = ([(x, y, z - bottom) for x, y, z in verts],
+                          shape[1])
+        return cache[key]
+
+    def plate_layers(self, plate_id):
+        """The layers a plate will be sliced into, worked out from the
+        layer heights (the slicer's uniform layering). Returns
+        {"tops": [layer top heights], "objects": [{"id", "name",
+        "height", "filament", "layer_height"}], "notes": [str]}."""
+        first = self._number_setting("initial_layer_print_height", 0.2)
+        default = self._number_setting("layer_height", 0.2)
+        objs, lists, notes = [], [], []
+        for o in self._plate_members(str(plate_id)):
+            size = self.object_size(o["id"])
+            if size is None:
+                notes.append(f"The shape of {o['name']} could not be read, "
+                             "so its layers are not counted here.")
+                continue
+            own = self.effective_object_overrides(o["id"]).get(
+                "layer_height")
+            try:
+                step = float(own) if own else default
+            except ValueError:
+                step = default
+            tops = layer_events.object_layer_tops(size[2], first, step)
+            lists.append(tops)
+            objs.append({"id": o["id"], "name": o["name"],
+                         "height": size[2], "layer_height": step,
+                         "filament": int(self.effective_extruder(
+                             o["id"], o["extruder"]) or 1)})
+        if any(name in self.entries for name in (
+                "Metadata/layer_heights_profile.txt",
+                "Metadata/layer_config_ranges.xml")):
+            notes.append("This project has variable layer heights or "
+                         "height ranges, so the layer numbers here are "
+                         "estimates. The slicer puts each event at the "
+                         "first layer that starts at the height or above.")
+        return {"tops": layer_events.merge_tops(lists), "objects": objs,
+                "notes": notes}
+
+    def plate_filaments(self, plate_id):
+        """The project filaments the objects on a plate print with,
+        including per-part choices and painted colours (a painted or
+        multi-part object counts as several, unknown which)."""
+        used = set()
+        for o in self._plate_members(str(plate_id)):
+            used.add(int(self.effective_extruder(o["id"], o["extruder"])
+                         or 1))
+            m, _head = self._object_block_head(o["id"])
+            if m:
+                for part_ext in re.findall(
+                        r'<part [^>]*>.*?<metadata key="extruder" '
+                        r'value="(\d+)"/>', m.group(1), re.S):
+                    used.add(int(part_ext))
+            for entry_name, _mesh, _nums in geometry.components_of(
+                    self.model_xml, o["id"]):
+                raw = (self.entries.get(entry_name) if entry_name
+                       else self.model_xml.encode("utf-8"))
+                if raw and (b"paint_color=" in raw
+                            or b"mmu_segmentation" in raw):
+                    used.add(0)     # painted: more than one filament
+        return used
+
+    def _filament_words(self, number):
+        names = self.filament_names()
+        name = names[number - 1] if 0 < number <= len(names) else ""
+        return f"filament {number}" + (f" ({name})" if name else "")
+
+    def _layer_mode(self, plate_id):
+        """The mode the slicer checks a plate's events against: a
+        filament change is dropped silently when it does not match
+        (proven 2026-12-07, Bambu Studio 2.8)."""
+        if self.filament_count() <= 1:
+            return "SingleExtruder"
+        if len(self.plate_filaments(plate_id)) > 1:
+            return "MultiExtruder"
+        return "MultiAsSingle"
+
+    def _filament_at(self, plate_id, height, layers, events=None):
+        """The filament printing just below `height` on a plate."""
+        events = (self.layer_events(plate_id) if events is None
+                  else events)
+        filament = None
+        for o in layers["objects"]:
+            if o["height"] > height - 1e-6:
+                filament = o["filament"]
+                break
+        if filament is None and layers["objects"]:
+            filament = layers["objects"][0]["filament"]
+        for e in events:
+            if (e["type"] == layer_events.TOOL_CHANGE
+                    and e["top_z"] <= height + 1e-3):
+                filament = e["extruder"]
+        return filament or 1
+
+    def stage_layer_event(self, plate_id, what, height, filament=None):
+        """Stage a pause ("pause") or a filament change ("change") on a
+        plate, after the layer that ends nearest to `height` mm: all
+        layers up to it are printed first. Returns the description
+        (describe_layer_event lines). A new event on the same layer
+        replaces an older one, as in the slicer's slider."""
+        pid = str(plate_id)
+        if pid not in {p["id"] for p in self.plates()}:
+            raise ProjectError(f"No plate {pid} in this project.")
+        try:
+            height = float(str(height).replace("mm", "").strip())
+        except (TypeError, ValueError):
+            raise ProjectError("The height must be a number of "
+                               "millimetres, such as 10 or 10.4.")
+        if not math.isfinite(height) or height <= 0:
+            raise ProjectError("The height must be more than 0 mm.")
+        layers = self.plate_layers(pid)
+        tops = layers["tops"]
+        if not tops:
+            raise ProjectError(f"Plate {pid} has no object to print, so "
+                               "there are no layers to pause at.")
+        before, after = layer_events.layer_after(tops, height)
+        if before < 0:
+            raise ProjectError(
+                f"{height:g} mm is below the end of the first layer "
+                f"({tops[0]:.2f} mm). Pause after the first layer at the "
+                "earliest.")
+        if after >= len(tops):
+            raise ProjectError(
+                f"The tallest object on plate {pid} ends at "
+                f"{tops[-1]:.2f} mm, so nothing is printed after "
+                f"{height:g} mm. Choose a lower height.")
+        top_z = tops[after]
+        if what == "pause":
+            code = str(self.effective_setting(self.PAUSE_GCODE_KEY)
+                       or "").strip()
+            if not code:
+                raise ProjectError(
+                    "This printer's profile has no pause G-code "
+                    f"({self.PAUSE_GCODE_KEY} is empty), so the slicer "
+                    "would not stop the printer. A pause cannot be "
+                    "added for this printer.")
+            event = {"top_z": top_z, "type": layer_events.PAUSE,
+                     "extruder": self._filament_at(pid, tops[before],
+                                                   layers),
+                     "gcode": code}
+        elif what == "change":
+            n = self.filament_count()
+            if n < 2:
+                raise ProjectError(
+                    "This project has only one filament, so there is "
+                    "no other filament to change to. Add a filament in "
+                    "the slicer first (or pause instead and swap the "
+                    "filament by hand).")
+            if len(self.plate_filaments(pid)) > 1:
+                raise ProjectError(
+                    f"The objects on plate {pid} already print with "
+                    "more than one filament. The slicer only changes "
+                    "filament at a height on a plate printed with one "
+                    "filament (it silently drops the change otherwise). "
+                    "A pause still works.")
+            try:
+                filament = int(filament)
+            except (TypeError, ValueError):
+                raise ProjectError("Choose the filament to change to.")
+            if not 1 <= filament <= n:
+                raise ProjectError(
+                    f"There is no filament {filament}; this project has "
+                    f"{n}.")
+            others = [e for e in self.layer_events(pid)
+                      if abs(e["top_z"] - top_z) > 1e-3]
+            current = self._filament_at(pid, tops[before], layers, others)
+            if filament == current:
+                raise ProjectError(
+                    f"Up to {tops[before]:.2f} mm plate {pid} already "
+                    f"prints with {self._filament_words(filament)}. "
+                    "Choose another filament.")
+            event = {"top_z": top_z, "type": layer_events.TOOL_CHANGE,
+                     "extruder": filament,
+                     "gcode": layer_events.TOOL_CHANGE_CODE}
+        else:
+            raise ProjectError(f"Unknown layer event {what!r}.")
+        old = next((e for e in self.layer_events(pid)
+                    if abs(e["top_z"] - top_z) < 1e-3), None)
+        words = self._event_title(event, tops)
+        self._replace_pending(
+            lambda c: (c["kind"] == "layer_event" and c["plate"] == pid
+                       and abs(c["top_z"] - top_z) < 1e-3),
+            {"kind": "layer_event", "action": "add", "plate": pid,
+             "top_z": top_z, "event": event,
+             "old": (self._event_title(old, tops) if old
+                     else "nothing at this layer"),
+             "new": words,
+             "label": f"Plate {pid}: {words}"})
+        return self.describe_layer_event(pid, event)
+
+    def stage_layer_event_removal(self, plate_id, top_z):
+        """Take an event away: a staged one is simply dropped, a saved
+        one is staged for removal. Returns its title."""
+        pid = str(plate_id)
+        try:
+            top_z = float(top_z)
+        except (TypeError, ValueError):
+            raise ProjectError("Unknown event.")
+        event = next((e for e in self.layer_events(pid)
+                      if abs(e["top_z"] - top_z) < 1e-3), None)
+        if event is None:
+            raise ProjectError("That pause or filament change is no "
+                               "longer there.")
+        tops = self.plate_layers(pid)["tops"]
+        title = self._event_title(event, tops)
+        self.pending = [c for c in self.pending
+                        if not (c["kind"] == "layer_event"
+                                and c["plate"] == pid
+                                and abs(c["top_z"] - top_z) < 1e-3)]
+        saved = self.saved_layer_events().get(pid, {}).get("events", [])
+        if any(abs(e["top_z"] - top_z) < 1e-3 for e in saved):
+            self._replace_pending(
+                lambda c: False,
+                {"kind": "layer_event", "action": "remove", "plate": pid,
+                 "top_z": top_z, "old": title, "new": "removed",
+                 "label": f"Plate {pid}: remove {title}"})
+        return title
+
+    def _event_title(self, event, tops):
+        """'pause after layer 50 of 384 (10.00 mm)'."""
+        what = layer_events.TYPE_WORDS.get(event["type"], "event")
+        if event["type"] in (layer_events.TOOL_CHANGE,
+                             layer_events.COLOR_CHANGE):
+            what += " to " + self._filament_words(event["extruder"])
+        after = self._event_index(event["top_z"], tops)
+        if tops and after > 0:
+            return (f"{what} after layer {after} of {len(tops)} "
+                    f"({tops[after - 1]:.2f} mm)")
+        return f"{what} at {event['top_z']:.2f} mm"
+
+    @staticmethod
+    def _event_index(top_z, tops):
+        """How many layers are printed before an event at top_z (the
+        index of the layer it runs in front of; nearest layer for an
+        event written at a height these layers do not have)."""
+        if not tops:
+            return 0
+        return min(range(len(tops)), key=lambda i: abs(tops[i] - top_z))
+
+    def describe_layer_event(self, plate_id, event):
+        """Plain sentences about an event: which layers come before and
+        after, what each object on the plate has printed by then, and
+        whether an opening gets covered by the next layer (the moment
+        to drop in a magnet, a nut or a tag)."""
+        pid = str(plate_id)
+        layers = self.plate_layers(pid)
+        tops = layers["tops"]
+        top_z = event["top_z"]
+        after = self._event_index(top_z, tops)
+        below = tops[after - 1] if after > 0 else 0.0
+        next_top = tops[after] if tops else top_z
+        lines = []
+        kind = event["type"]
+        if kind == layer_events.PAUSE:
+            lines.append(
+                f"The printer pauses after layer {after} of {len(tops)}, "
+                f"which ends at {below:.2f} mm. After you resume it "
+                f"prints layer {after + 1}, from {below:.2f} to "
+                f"{next_top:.2f} mm.")
+        elif kind in (layer_events.TOOL_CHANGE,
+                      layer_events.COLOR_CHANGE):
+            others = [e for e in self.layer_events(pid)
+                      if abs(e["top_z"] - top_z) > 1e-3]
+            was = self._filament_at(pid, below, layers, others)
+            lines.append(
+                f"Layers 1 to {after} (up to {below:.2f} mm) print with "
+                f"{self._filament_words(was)}; from layer {after + 1} "
+                f"({below:.2f} mm) up, the plate prints with "
+                f"{self._filament_words(event['extruder'])}.")
+        else:
+            lines.append(f"A {layer_events.TYPE_WORDS.get(kind, 'event')} "
+                         f"runs after layer {after} ({below:.2f} mm).")
+        done, going = [], []
+        for o in layers["objects"]:
+            if o["height"] <= below + 1e-3:
+                done.append(f"{o['name']} ({o['height']:.2f} mm tall)")
+            else:
+                going.append(o)
+        if done:
+            lines.append("Already finished before it: "
+                         + "; ".join(done) + ".")
+        for o in going:
+            left = o["height"] - below
+            text = (f"{o['name']} is printed up to {below:.2f} of its "
+                    f"{o['height']:.2f} mm; {left:.2f} mm remain above.")
+            covered = self._covered_at(o, below, next_top, tops)
+            if covered:
+                text += " At this height " + covered + "."
+            lines.append(text)
+        lines.extend(layers["notes"])
+        return lines
+
+    def _covered_at(self, obj, below, next_top, tops):
+        mesh = self._placed_mesh(obj["id"])
+        if mesh is None:
+            return ""
+        verts, tris = mesh
+        lower = [t for t in tops if t < below - 1e-3]
+        z_below = (below + (lower[-1] if lower else 0.0)) / 2.0
+        z_above = (below + next_top) / 2.0
+        cut_below = layer_events.section(verts, tris, z_below)
+        cut_above = layer_events.section(verts, tris, z_above)
+        words = layer_events.covered_words(cut_below, cut_above)
+        if words and not (cut_below[2] and cut_above[2]):
+            words += " (the mesh has gaps, so this is a rough reading)"
+        return words
+
+    def covered_heights(self, plate_id):
+        """Where an opening gets its roof, plate-wide: [(height of the
+        last layer below the roof, object name, covered area)] - the
+        heights worth pausing after to embed something. Every layer of
+        every object is cut, so this takes a few seconds on big meshes;
+        cached per placement."""
+        pid = str(plate_id)
+        layers = self.plate_layers(pid)
+        found = []
+        for o in layers["objects"]:
+            mesh = self._placed_mesh(o["id"])
+            if mesh is None:
+                continue
+            tops = [t for t in layers["tops"] if t <= o["height"] + 1e-3]
+            key = ("covered", o["id"], tuple(tops),
+                   len(mesh[0]), mesh[0][0] if mesh[0] else None)
+            if key not in self._preflight_cache:
+                self._preflight_cache[key] = layer_events.covered_heights(
+                    mesh[0], mesh[1], tops)
+            found.extend((z, o["name"], area)
+                         for z, area in self._preflight_cache[key])
+        return sorted(found)
+
+    def _apply_layer_events(self, entries):
+        """The layer-events entry as it must be after the save: staged
+        additions and removals applied, and every plate's mode matched
+        to the filaments its objects will print with (a mismatch makes
+        the slicer drop filament changes). Untouched when nothing about
+        it changes."""
+        raw = entries.get(layer_events.ENTRY)
+        if raw is None and not any(c["kind"] == "layer_event"
+                                   for c in self.pending):
+            return entries
+        plates = self.saved_layer_events()
+        for c in self.pending:
+            if c["kind"] == "layer_event":
+                plates.setdefault(c["plate"], {"mode": None, "events": []})
+        known = {p["id"] for p in self.plates()}
+        for pid, info in plates.items():
+            info["events"] = [{k: v for k, v in e.items() if k != "staged"}
+                              for e in self.layer_events(pid)]
+            if pid in known and info["events"]:
+                info["mode"] = self._layer_mode(pid)
+        text = layer_events.write(plates)
+        if raw is not None and layer_events.same(
+                raw.decode("utf-8", "replace"), text):
+            return entries
+        entries = dict(entries)
+        entries[layer_events.ENTRY] = text.encode("utf-8")
+        return entries
 
     def stage_move(self, objectid, x, y):
         """Stage a new centre position (mm) for one object."""
@@ -2383,6 +2798,8 @@ class ProjectSession:
             ";".join(sorted(slot)) for slot in diff
         ]
 
+        if self.supports_layer_events:
+            entries_work = self._apply_layer_events(entries_work)
         entries = entries_work
         entries[engine.MODEL_ENTRY] = model_xml.encode("utf-8")
         entries[engine.MODEL_SETTINGS_ENTRY] = ms_xml.encode("utf-8")
@@ -2676,6 +3093,12 @@ class ProjectSession:
                 entries[seq_name] = json.dumps(seq).encode("utf-8")
             except (ValueError, AttributeError):
                 del entries[seq_name]
+        # Pauses and filament changes follow their plate's new number
+        # (a one-plate copy for slicing must keep its plate's pauses).
+        if layer_events.ENTRY in entries:
+            entries[layer_events.ENTRY] = layer_events.renumber(
+                entries[layer_events.ENTRY].decode("utf-8", "replace"),
+                renumber).encode("utf-8")
 
         backup = self._write_entries_now(entries, "removing empty plates",
                                          keep_backup)

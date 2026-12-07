@@ -23,6 +23,7 @@ import json
 
 import engine_driver
 import geometry
+import layer_events
 from version import VERSION
 import step_mesh
 import toolpath
@@ -62,6 +63,7 @@ EDITOR_TABS = [
     ("filaments", "Filaments"),
     ("presets", "Printer and presets"),
     ("placement", "Placement"),
+    ("layers", "Pauses and filament changes"),
     ("all", "All settings"),
     ("backups", "Backups"),
 ]
@@ -841,6 +843,11 @@ TOUR_TABS = {
                   "file live here too; what does not fit on a plate can "
                   "spill onto new plates. A 3D view mirrors it for "
                   "sighted users; nothing exists only in the picture."),
+    "layers": ("A pause after a height, to put a magnet, a nut, a coin "
+               "or a tag into the print, or a filament change from a "
+               "height on - with the layer it lands on and what is "
+               "printed just before and after, in words, and a finder "
+               "for the heights where a hidden pocket gets its roof."),
     "all": ("Every setting in the project, searchable by plain words or "
             "by the slicer's own key name - nothing is out of reach."),
     "backups": ("Every earlier version AccessSlice saved, restorable with "
@@ -2664,6 +2671,200 @@ _SCOPE_GROUPS = [
      "The machine itself: size, nozzles, extruders, machine G-code. "
      "Rarely needs changing by hand."),
 ]
+
+
+def _layer_event_form(session, pid, multi, check):
+    """The add form of one plate: what, after which height, to which
+    filament - with a Check button that only describes the height."""
+    p = pid
+    sfx = f"-{pid}"
+    n = session.filament_count()
+    what = (check or {}).get("what", "pause")
+    height = (check or {}).get("height", "")
+    chosen = str((check or {}).get("filament", ""))
+    can_change = n > 1 and len(session.plate_filaments(pid)) <= 1
+    names = session.filament_names()
+    opts = "".join(
+        f'<option value="{i + 1}"'
+        + (" selected" if chosen == str(i + 1) else "")
+        + f">Filament {i + 1}"
+        + (f" - {esc(names[i])}" if i < len(names) else "")
+        + "</option>" for i in range(n))
+    change_rows = ""
+    if can_change:
+        change_rows = f"""
+  <label class="radio-row"><input type="radio" name="what" value="change"
+    {"checked" if what == "change" else ""}> Change filament (the
+    AMS changes it by itself)</label>
+  <div class="setting-row">
+    <label for="f-filament{sfx}">To filament (for a filament change)</label>
+    <select id="f-filament{sfx}" name="filament">{opts}</select>
+  </div>"""
+    elif n > 1:
+        change_rows = ("<p class='hint'>A filament change is not offered "
+                       "here: the objects on this plate already print "
+                       "with more than one filament, and the slicer "
+                       "drops a change at a height on such a plate. A "
+                       "pause works.</p>")
+    return f"""
+<form method="post" action="/project/layers">
+  <input type="hidden" name="plate" value="{esc(p)}">
+  <fieldset>
+  <legend>Add a pause or a filament change on plate {esc(p)}</legend>
+  <label class="radio-row"><input type="radio" name="what" value="pause"
+    {"checked" if what != "change" else ""}> Pause (to put in a
+    magnet, a nut, a coin or a tag)</label>
+  {change_rows}
+  <div class="setting-row">
+    <label for="f-height{sfx}">After this height (mm)</label>
+    <p class="hint" id="h-height{sfx}">Everything up to this height is
+       printed first. It is rounded to the nearest layer; Check this
+       height tells you which layer that is and what is printed just
+       before and after.</p>
+    <input type="text" id="f-height{sfx}" name="height" inputmode="decimal"
+      size="8" autocomplete="off" value="{esc(str(height))}"
+      aria-describedby="h-height{sfx}">
+  </div>
+  </fieldset>
+  <button name="check" value="1" id="btn-check{sfx}">Check this
+  height</button>
+  <button class="primary" name="add" value="1" id="btn-add{sfx}">Add
+  it</button>
+</form>"""
+
+
+def render_layers_tab(session, check=None, openings=None, msg=None):
+    """Pauses and filament changes at a height, per plate.
+
+    check: {"plate", "what", "height", "filament", "lines"} - the
+    description of a height the user asked about (nothing staged).
+    openings: {"plate", "found"} - the heights where an opening gets
+    covered, when the user asked for them (a few seconds of work)."""
+    if not getattr(session, "supports_layer_events", False):
+        inner = ("<p>Pauses and filament changes at a height are not "
+                 "available for this slicer's projects yet. They work "
+                 "for Bambu Studio, OrcaSlicer, Anycubic Slicer Next and "
+                 "Creality Print projects.</p>")
+        return _editor_page(session, "layers", inner, msg=msg)
+    plates = session.plates() or [{"id": "1", "name": ""}]
+    multi = len(plates) > 1
+    sections = []
+    for plate in plates:
+        pid = plate["id"]
+        layers = session.plate_layers(pid)
+        tops = layers["tops"]
+        head = (f"<h3>Plate {esc(pid)}"
+                + (f" ({esc(plate['name'])})" if plate.get("name") else "")
+                + "</h3>")
+        if not tops:
+            sections.append(head + "<p>Nothing to print on this plate, "
+                            "so there are no layers.</p>")
+            continue
+        steps = sorted({o["layer_height"] for o in layers["objects"]})
+        used = sorted(f for f in session.plate_filaments(pid) if f)
+        facts = (f"About {len(tops)} layers, up to {tops[-1]:.2f} mm: "
+                 f"the first layer {tops[0]:.2f} mm, then "
+                 + " or ".join(f"{s:.2f}" for s in steps)
+                 + " mm per layer. ")
+        if used:
+            facts += ("It prints with "
+                      + " and ".join(session._filament_words(f)
+                                     for f in used) + ".")
+        parts = [head, f"<p>{esc(facts)}</p>"]
+        parts.extend(f'<p class="unsaved-note">{esc(n)}</p>'
+                     for n in layers["notes"])
+        events = session.layer_events(pid)
+        if events:
+            items = []
+            for e in events:
+                title = session._event_title(e, tops)
+                staged = (' <span class="staged">not saved yet</span>'
+                          if e["staged"] else "")
+                about = " ".join(session.describe_layer_event(pid, e))
+                items.append(
+                    f"<li><strong>{esc(title[0].upper() + title[1:])}"
+                    f"</strong>{staged}. {esc(about)} "
+                    + _button_form("/project/layers",
+                                   "Remove this " + (
+                                       "pause" if e["type"] == 1
+                                       else "change"),
+                                   hidden={"plate": pid,
+                                           "remove": f"{e['top_z']:g}"})
+                    + "</li>")
+            parts.append("<p>On this plate:</p><ol>" + "".join(items)
+                         + "</ol>")
+        else:
+            parts.append("<p>No pause or filament change on this plate "
+                         "yet.</p>")
+        mine = check if check and check.get("plate") == pid else None
+        if mine and mine.get("lines"):
+            parts.append(
+                f'<div class="check-result" role="region" '
+                f'aria-label="What happens after {esc(mine["height"])} mm">'
+                f'<h4 id="check-{esc(pid)}" tabindex="-1">What happens after '
+                f'{esc(mine["height"])} mm</h4>'
+                + "".join(f"<p>{esc(line)}</p>" for line in mine["lines"])
+                + "<p>Nothing is staged yet: press Add it to add this."
+                "</p></div>")
+        parts.append(_layer_event_form(session, pid, multi, mine))
+        found = (openings["found"] if openings
+                 and openings.get("plate") == pid else None)
+        if found is None:
+            parts.append(
+                f'<form method="get" action="/project/layers#openings-{esc(pid)}">'
+                f'<input type="hidden" name="openings" value="{esc(pid)}">'
+                f'<button id="btn-openings-{esc(pid)}">Find the heights '
+                "where an opening gets covered</button>"
+                '<p class="hint">Cuts every layer of every object and '
+                "lists where a pocket or hole gets its roof: the heights "
+                "to pause after when something should be sealed inside. "
+                "Takes a few seconds on big models.</p></form>")
+        else:
+            parts.append(_openings_html(pid, found))
+        sections.append("".join(parts))
+    inner = f"""
+<p>A pause stops the printer after a layer, so you can put something
+into the print: a magnet, a nut, a coin or an NFC tag. It waits until
+you resume it on the printer or in its app. A filament change switches
+to another filament of the project from a height on; with an AMS it
+happens by itself.</p>
+<p class="hint">The slicer stores these in the project, as its layer
+slider does. Its slider shows each one on the first layer printed
+after it, so a pause after 10.00 mm shows there as 10.20 mm with 0.2
+mm layers. Slice again after a change: the pause is in the G-code
+only from the next slice on.</p>
+{"".join(sections)}"""
+    return _editor_page(session, "layers", inner, msg=msg)
+
+
+def _openings_html(pid, found):
+    """The list of heights where an opening gets covered, each with a
+    one-press pause after it."""
+    head = (f'<h4 id="openings-{esc(pid)}" tabindex="-1">Where an opening '
+            "gets covered</h4>")
+    if not found:
+        return head + ("<p>No opening gets covered anywhere on this "
+                       "plate: there is no closed pocket or hole with a "
+                       "roof in these models.</p>")
+    shown = sorted(sorted(found, key=lambda f: -f[2])[:15])
+    more = len(found) - len(shown)
+    items = []
+    for z, name, area in shown:
+        items.append(
+            f"<li>After {z:.2f} mm in {esc(name)}: about "
+            f"{esc(layer_events.area_words(area))} gets covered by the next "
+            "layer. "
+            + _button_form("/project/layers", f"Pause after {z:.2f} mm",
+                           hidden={"plate": pid, "what": "pause",
+                                   "height": f"{z:g}", "add": "1"})
+            + "</li>")
+    note = (f"<p>{more} smaller ones are not listed.</p>" if more > 0
+            else "")
+    return (head + f"<p>{len(found)} found, listed from the bottom up. "
+            "A model with a hollow inside (a boat's cabin, a box with a "
+            "lid) lists its roofs too; a hidden pocket for a magnet "
+            "shows as one clear line.</p><ul>" + "".join(items) + "</ul>"
+            + note)
 
 
 def render_all_tab(session, query, msg=None):

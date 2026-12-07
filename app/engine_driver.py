@@ -32,10 +32,12 @@ own after TIMEOUT_S.
 
 import datetime
 import json
+import re
 import shutil
 import subprocess
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import noconsole
@@ -52,6 +54,52 @@ def build_command(exe, project_path, plate, out_name):
     """The CLI invocation. plate 0 = all plates, N = that plate only."""
     return [str(exe), "--slice", str(plate),
             "--export-3mf", out_name, str(project_path)]
+
+
+def manual_map_options(project_path, plate):
+    """The command-line options that carry a plate's MANUAL filament-
+    to-nozzle map, or [] when the plates sliced choose automatically.
+
+    Bambu Studio 2.9.2's command line crashes (0xc0000005, while
+    loading) on any project whose plate has filament_map_mode Manual:
+    it never reads the map from the plate. Given the same map as
+    --filament-map-mode Manual --filament-map 1,2,..., it slices and
+    follows it (G-code filament_map, the nozzle heated). Proven
+    2026-12-07 on the test Benchy and a user's H2C case (docs/log.md).
+
+    plate 0 means every plate: the options then apply to all of them,
+    so they are only given when every plate is manual with the same
+    map. Raises ValueError (plain words) for a mix that one set of
+    options cannot express."""
+    try:
+        with zipfile.ZipFile(project_path) as z:
+            ms = z.read("Metadata/model_settings.config").decode(
+                "utf-8", "replace")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return []
+    plates = []
+    for m in re.finditer(r"<plate>(.*?)</plate>", ms, re.S):
+        block = m.group(1)
+        pid = re.search(r'key="plater_id" value="([^"]*)"', block)
+        mode = re.search(r'key="filament_map_mode" value="([^"]*)"', block)
+        maps = re.search(r'key="filament_maps" value="([^"]*)"', block)
+        plates.append((pid.group(1) if pid else "",
+                       mode.group(1) if mode else "",
+                       maps.group(1).split() if maps else []))
+    chosen = [p for p in plates if int(plate) == 0 or p[0] == str(plate)]
+    manual = [p for p in chosen if p[1] == "Manual"]
+    if not manual:
+        return []
+    if len(manual) != len(chosen) or len({tuple(p[2]) for p in manual}) > 1:
+        raise ValueError(
+            "These plates choose their nozzles differently (some by "
+            "hand, some automatically, or by hand in different ways), "
+            "and Bambu Studio's command line can only take one choice "
+            "for all of them. Slice the plates one at a time.")
+    if not manual[0][2]:
+        return []
+    return ["--filament-map-mode", "Manual",
+            "--filament-map", ",".join(manual[0][2])]
 
 
 class SliceJob:
@@ -145,13 +193,21 @@ class SliceJob:
         """The CLI invocation. Reaches the module function at call
         time so tests' monkeypatching of build_command keeps working;
         another engine's SliceJob subclass overrides this."""
-        return build_command(self.exe, self.engine_input,
-                             self.engine_plate, self.out_name)
+        cmd = build_command(self.exe, self.engine_input,
+                            self.engine_plate, self.out_name)
+        if Path(self.exe).name.lower().startswith("bambu-studio"):
+            cmd = cmd + manual_map_options(self.engine_input,
+                                           self.engine_plate)
+        return cmd
 
     def _run(self):
         try:
             self.out_dir.mkdir(parents=True, exist_ok=True)
-            cmd = self._build_command()
+            try:
+                cmd = self._build_command()
+            except ValueError as e:
+                self._finish("failed", {"problem": str(e)})
+                return
             log_path = self.out_dir / CLI_LOG_NAME
             with open(log_path, "wb") as log:
                 log.write((" ".join(cmd) + "\r\n\r\n").encode("utf-8"))
