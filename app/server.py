@@ -1534,6 +1534,23 @@ class Handler(BaseHTTPRequestHandler):
             f"Sent: {name}. The page follows it under The command and "
             "says when it is done."))
 
+    @staticmethod
+    def _printer_file_start_check(lan, ip, kwargs, field):
+        """Refuse a start from the files page in words, as a send does:
+        without the hands-on plate-empty tick, or when the printer
+        would ignore the start or must not be interrupted
+        (pre_send_problem). Raises ProjectError; returns nothing."""
+        if field("plate_empty") != "yes":
+            raise ProjectError(
+                "Nothing was started. First check with your hands "
+                "that the build plate is empty, then tick the "
+                "confirmation - a leftover print on the plate can "
+                "wreck the printer.")
+        pre = getattr(lan, "pre_send_problem", None)
+        problem = pre(ip, **kwargs) if pre is not None else None
+        if problem:
+            raise ProjectError(problem)
+
     def _post_printer_file(self, config, backend, ip, key, verb, field,
                            back):
         lan = backend.lan
@@ -1543,12 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
             if not path or ".." in path.split("/"):
                 raise ProjectError("Choose a file on the printer first.")
         if verb == "start":
-            if field("plate_empty") != "yes":
-                raise ProjectError(
-                    "Nothing was started. First check with your hands "
-                    "that the build plate is empty, then tick the "
-                    "confirmation - a leftover print on the plate can "
-                    "wreck the printer.")
+            self._printer_file_start_check(lan, ip, kwargs, field)
             lan.start_print(ip, path, **kwargs)
             diagnostics.log(f"Printer asked to print {path}")
             online.count("printer_controls")
@@ -1566,6 +1578,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect(back, msg=f"Deleted {path} from the "
                                             "printer.")
         if verb == "upload":
+            start = field("start") == "yes"
+            if start:
+                # The same hands-on check as every other start, asked
+                # before the upload (found 2026-12-09: upload-and-start
+                # skipped it).
+                self._printer_file_start_check(lan, ip, kwargs, field)
             source = Path(field("file").strip().strip('"'))
             if not field("file").strip():
                 raise ProjectError("Type the path of the file to upload "
@@ -1587,7 +1605,7 @@ class Handler(BaseHTTPRequestHandler):
             diagnostics.log(f"Uploaded {source} to the printer as "
                             f"{target}")
             online.count("printer_controls")
-            if field("start") == "yes":
+            if start:
                 lan.start_print(ip, target, **kwargs)
                 return self._redirect("/printer", msg=(
                     f"Uploaded {name} and asked the printer to print "

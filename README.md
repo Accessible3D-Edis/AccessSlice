@@ -132,7 +132,7 @@ can tell you when a new version is out (see Privacy and safety).
 1. Open the **Releases** page of this project on GitHub:
    https://github.com/Accessible3D-Edis/AccessSlice/releases
 2. Under the newest release, download `AccessSlice-Setup-<version>.exe`
-   (for example `AccessSlice-Setup-1.4.0.exe`).
+   (for example `AccessSlice-Setup-1.4.1.exe`).
 3. Run the downloaded file. The installer is a standard Windows
    installer and reads well with a screen reader. Press Next through
    its pages; the defaults are right for almost everyone.
@@ -332,7 +332,8 @@ is needed once; AccessSlice does the rest from then on.
    network, to a USB drive with one button, or through the slicer's
    own send window for Bambu Lab printers. Before a print starts,
    AccessSlice asks you to check with your hands that the build plate
-   is empty.
+   is empty. The same check comes before starting a file on the
+   printer's Files page, also one you upload and start at once.
 
 5. **Print.** For Prusa and Creality printers, the Printer status page
    reads the progress aloud every half minute and announces the end.
@@ -397,7 +398,9 @@ and can be read at any time.
   put back untouched.
 - **Printer safety.** Moves are checked before they are sent: nothing
   below the plate, no sideways move with the nozzle low, a lift before
-  homing. A print only starts after you confirm the plate is empty.
+  homing. A print only starts after you confirm the plate is empty,
+  also a file you upload on the printer's Files page and start at
+  once. A start is refused, in words, while the printer is busy.
 
 ## When something goes wrong
 

@@ -17,7 +17,9 @@ Covers
   the printer prints,
 - the files page: the listing, the start with its plate-empty
   confirmation, the delete with its confirmation, the upload from a
-  path on this PC, and a path trick refused, and
+  path on this PC, upload-and-start wanting the plate-empty tick and
+  pre_send_problem before anything is uploaded (hand-found
+  2026-12-09), and a path trick refused, and
 - a slicer without printer control sent home in words.
 """
 
@@ -414,6 +416,68 @@ class ControlPagesTests(unittest.TestCase):
         status, body, location = self.get("/printer/files?path=../x")
         self.assertEqual(status, 303)
         self.assertIn("not a folder", urllib.parse.unquote(location))
+
+    def test_upload_and_start_wants_the_plate_check_first(self):
+        # Hand-found 2026-12-09 (clock_shell to the Core One, not
+        # triggered): upload-and-start started a print without the
+        # plate-empty tick and without pre_send_problem. Now it is
+        # refused before anything reaches the printer, like every
+        # other start.
+        status, body, _l = self.get("/printer/files")
+        form = body[body.index('action="/printer/files/upload"'):]
+        form = form[:form.index("</form>")]
+        self.assertIn('name="start"', form)
+        self.assertIn('name="plate_empty"', form)
+        self.assertIn("the build plate is empty", form)
+        source = H.sandbox / "plate.gcode"
+        source.write_bytes(b'M862.3 P "COREONE"\nM300 S1000 P300\n')
+        files_before = set(self.printer.files)
+        beeps = self.printer.beeps
+        try:
+            # No tick: nothing uploaded, nothing started.
+            path, msg = self.post("/printer/files/upload",
+                                  file=str(source), folder="",
+                                  start="yes")
+            self.assertEqual(path, "/printer/files")
+            self.assertIn("Nothing was started", msg)
+            self.assertIn("build plate is empty", msg)
+            self.assertEqual(set(self.printer.files), files_before)
+            # A printer that must not be interrupted: refused in its
+            # own words before the upload, and for the start verb too.
+            problem = ("Nothing was sent: the printer is printing "
+                       "(Cykel.gcode). Wait for it to finish, or stop it "
+                       "on the printer, then send again.")
+            prusalink.pre_send_problem = lambda ip, key=None: problem
+            try:
+                path, msg = self.post("/printer/files/upload",
+                                      file=str(source), folder="",
+                                      start="yes", plate_empty="yes")
+                self.assertIn("Cykel.gcode", msg)
+                self.assertEqual(set(self.printer.files), files_before)
+                path, msg = self.post("/printer/files/start",
+                                      path="example_print.gcode",
+                                      plate_empty="yes")
+                self.assertIn("Cykel.gcode", msg)
+            finally:
+                del prusalink.pre_send_problem
+            self.assertEqual(self.printer.beeps, beeps)
+            self.assertIn(self.printer.state,
+                          ("IDLE", "FINISHED", "STOPPED"))
+            # Upload without start needs no tick, as before.
+            path, msg = self.post("/printer/files/upload",
+                                  file=str(source), folder="")
+            self.assertIn("Uploaded plate_", msg)
+            # With the tick: uploaded and started.
+            path, msg = self.post("/printer/files/upload",
+                                  file=str(source), folder="",
+                                  start="yes", plate_empty="yes")
+            self.assertEqual(path, "/printer")
+            self.assertIn("asked the printer to print", msg)
+            self.assertTrue(self.printer.wait_for_state("FINISHED"))
+            self.assertEqual(self.printer.beeps, beeps + 1)
+        finally:
+            for key in set(self.printer.files) - files_before:
+                self.printer.delete(key[len("usb/"):])
 
     # ------------------------------------------------- other slicer
 

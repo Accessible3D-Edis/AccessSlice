@@ -4362,7 +4362,10 @@ def render_printer_files(ip, path, entries, msg=None):
   {browse_button("upload-path", "gcode", "the print file")}</div>
   <input type="hidden" name="folder" value="{esc(path)}">
   <label class="radio-row"><input type="checkbox" name="start"
-    value="yes"> Start printing it at once (only with an empty plate)</label>
+    value="yes"> Start printing it at once</label>
+  <label class="radio-row"><input type="checkbox" name="plate_empty"
+    value="yes"> I checked: the build plate is empty (needed to start
+    it at once)</label>
   <p><button class="primary">Upload</button></p>
 </form>
 <p><a class="button" href="/printer/files{('?path=' + esc(urlquote(path))) if path else ''}">Read again</a>
